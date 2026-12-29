@@ -1,0 +1,49 @@
+# Python / Virtual Environments
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+
+# Node / Frontend
+node_modules/
+dist/
+.vite/
+
+# Build artifacts
+build/
+cmake-build-*/
+out/
+*.exe
+*.o
+*.obj
+*.a
+*.lib
+*.dll
+*.so
+*.dylib
+*.pdb
+/dpi_engine
+/dpi_engine_mt
+/packet_analyzer
+compile_commands.json
+CMakeSettings.json
+
+# Generated packet captures & reports
+*.pcap
+*.cap
+*.json.tmp
+
+# Secrets & environment files
+.env
+.env.*
+*.key
+*.pem
+
+# Unrelated local documents & OS/IDE files
+*.docx
+.vscode/
+.vs/
+.DS_Store
+Thumbs.db
