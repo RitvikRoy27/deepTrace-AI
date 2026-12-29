@@ -1,3 +1,4 @@
+<<<<<<< HEAD
 # DPI Engine - Deep Packet Inspection System
 
 
@@ -1124,3 +1125,7 @@ project 3/
    ```
 3. Open `http://127.0.0.1:5173` in your browser. The **Overview** page automatically calls `GET http://127.0.0.1:8000/api/health` and displays **Checking**, **Connected**, or **Disconnected** status.
 
+=======
+# deepTrace-AI
+this is my project about Deep Packet Inspection &amp; AI-Powered Network Security Platform based on the cyber security domain where i am also integrating machine learning , artificial intelligence , computer networks and web development concepts
+>>>>>>> origin/main
