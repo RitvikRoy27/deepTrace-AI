@@ -13,6 +13,7 @@ dist/
 
 # Build artifacts
 build/
+build-linux/
 cmake-build-*/
 out/
 *.exe
