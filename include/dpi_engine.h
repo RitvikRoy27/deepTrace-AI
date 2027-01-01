@@ -3,6 +3,7 @@
 
 #include "types.h"
 #include "pcap_reader.h"
+#include "live_capture.h"
 #include "packet_parser.h"
 #include "load_balancer.h"
 #include "fast_path.h"
@@ -72,6 +73,16 @@ public:
     // output_file: Path to output PCAP (forwarded traffic)
     bool processFile(const std::string& input_file, 
                      const std::string& output_file);
+
+    // Capture and inspect live packets from a network interface (Npcap).
+    // output_file is optional; if empty, packets are inspected without writing a PCAP.
+    // duration_seconds <= 0 runs until requestStop() is called (e.g. Ctrl+C).
+    bool processLive(const std::string& interface_name,
+                     const std::string& output_file = "",
+                     int duration_seconds = 0);
+
+    // Thread-safe request to stop an active capture (e.g. from Ctrl+C handler)
+    void requestStop();
     
     // Start the engine (starts all threads)
     void start();
@@ -153,9 +164,11 @@ private:
     // Control
     std::atomic<bool> running_{false};
     std::atomic<bool> processing_complete_{false};
+    std::atomic<bool> stop_requested_{false};
     
-    // Reader thread (separate for PCAP input)
+    // Reader thread (separate for PCAP input or live capture)
     std::thread reader_thread_;
+    std::unique_ptr<PacketAnalyzer::LiveCapture> live_capture_;
     
     // Output handling
     void outputThreadFunc();
@@ -167,8 +180,12 @@ private:
     // Write a packet to output file
     void writeOutputPacket(const PacketJob& job);
     
-    // Reader function
+    // Reader functions
     void readerThreadFunc(const std::string& input_file);
+    void liveReaderThreadFunc(int duration_seconds);
+    void dispatchParsedPacket(const PacketAnalyzer::RawPacket& raw,
+                              const PacketAnalyzer::ParsedPacket& parsed,
+                              uint32_t& packet_id);
     
     // Convert ParsedPacket to PacketJob
     PacketJob createPacketJob(const PacketAnalyzer::RawPacket& raw,

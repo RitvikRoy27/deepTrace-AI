@@ -126,6 +126,8 @@ bool DPIEngine::processFile(const std::string& input_file,
     std::cout << "\n[DPIEngine] Processing: " << input_file << "\n";
     std::cout << "[DPIEngine] Output to:  " << output_file << "\n\n";
     
+    stop_requested_ = false;
+    
     // Initialize if not already done
     if (!rule_manager_) {
         if (!initialize()) {
@@ -167,6 +169,149 @@ bool DPIEngine::processFile(const std::string& input_file,
     return true;
 }
 
+bool DPIEngine::processLive(const std::string& interface_name,
+                            const std::string& output_file,
+                            int duration_seconds) {
+    stop_requested_ = false;
+
+    if (!rule_manager_) {
+        if (!initialize()) {
+            return false;
+        }
+    }
+
+    live_capture_ = std::make_unique<PacketAnalyzer::LiveCapture>();
+    if (!live_capture_->open(interface_name)) {
+        std::cerr << "[LiveCapture] Error: " << live_capture_->getLastError() << "\n";
+        live_capture_.reset();
+        return false;
+    }
+
+    std::cout << "\n[DPIEngine] Live capture interface: "
+              << live_capture_->getActiveInterfaceName() << "\n";
+    if (!live_capture_->getActiveInterfaceDescription().empty()) {
+        std::cout << "[DPIEngine] Adapter description:    "
+                  << live_capture_->getActiveInterfaceDescription() << "\n";
+    }
+    if (!output_file.empty()) {
+        output_file_.open(output_file, std::ios::binary);
+        if (!output_file_.is_open()) {
+            std::cerr << "[DPIEngine] Error: Cannot open output file: " << output_file << "\n";
+            live_capture_->close();
+            live_capture_.reset();
+            return false;
+        }
+        PacketAnalyzer::PcapGlobalHeader header{};
+        header.magic_number = 0xa1b2c3d4;
+        header.version_major = 2;
+        header.version_minor = 4;
+        header.thiszone = 0;
+        header.sigfigs = 0;
+        header.snaplen = 65535;
+        header.network = static_cast<uint32_t>(live_capture_->getDatalink());
+        writeOutputHeader(header);
+        std::cout << "[DPIEngine] Output to:              " << output_file << "\n";
+    }
+    if (duration_seconds > 0) {
+        std::cout << "[DPIEngine] Capture duration:       " << duration_seconds << "s\n";
+    } else {
+        std::cout << "[DPIEngine] Press Ctrl+C to stop live capture...\n";
+    }
+    std::cout << "\n";
+
+    start();
+    reader_thread_ = std::thread(&DPIEngine::liveReaderThreadFunc, this, duration_seconds);
+
+    waitForCompletion();
+    std::this_thread::sleep_for(std::chrono::milliseconds(200));
+    stop();
+
+    if (output_file_.is_open()) {
+        output_file_.close();
+    }
+    live_capture_.reset();
+
+    std::cout << generateReport();
+    std::cout << fp_manager_->generateClassificationReport();
+
+    return true;
+}
+
+void DPIEngine::requestStop() {
+    stop_requested_ = true;
+    if (live_capture_) {
+        live_capture_->stop();
+    }
+}
+
+void DPIEngine::dispatchParsedPacket(const PacketAnalyzer::RawPacket& raw,
+                                     const PacketAnalyzer::ParsedPacket& parsed,
+                                     uint32_t& packet_id) {
+    // Only process IP packets with TCP/UDP
+    if (!parsed.has_ip || (!parsed.has_tcp && !parsed.has_udp)) {
+        return;
+    }
+
+    // Create packet job
+    PacketJob job = createPacketJob(raw, parsed, packet_id++);
+
+    // Update global stats
+    stats_.total_packets++;
+    stats_.total_bytes += raw.data.size();
+
+    if (parsed.has_tcp) {
+        stats_.tcp_packets++;
+    } else if (parsed.has_udp) {
+        stats_.udp_packets++;
+    }
+
+    // Send to appropriate LB based on hash
+    LoadBalancer& lb = lb_manager_->getLBForPacket(job.tuple);
+    lb.getInputQueue().push(std::move(job));
+}
+
+void DPIEngine::liveReaderThreadFunc(int duration_seconds) {
+    PacketAnalyzer::RawPacket raw;
+    PacketAnalyzer::ParsedPacket parsed;
+    uint32_t packet_id = 0;
+
+    auto start_time = std::chrono::steady_clock::now();
+    std::cout << "[LiveReader] Listening for packets...\n";
+
+    while (!stop_requested_ && live_capture_ && !live_capture_->isStopped()) {
+        if (duration_seconds > 0) {
+            auto elapsed = std::chrono::duration_cast<std::chrono::seconds>(
+                std::chrono::steady_clock::now() - start_time);
+            if (elapsed.count() >= duration_seconds) {
+                break;
+            }
+        }
+
+        int rc = live_capture_->readNextPacket(raw);
+        if (rc == 0) {
+            continue;
+        }
+        if (rc < 0) {
+            if (!stop_requested_ && !live_capture_->isStopped()) {
+                std::cerr << "[LiveReader] Capture stopped with error: "
+                          << live_capture_->getLastError() << "\n";
+            }
+            break;
+        }
+
+        if (!PacketAnalyzer::PacketParser::parse(raw, parsed)) {
+            continue;
+        }
+
+        dispatchParsedPacket(raw, parsed, packet_id);
+    }
+
+    if (live_capture_) {
+        live_capture_->close();
+    }
+    std::cout << "[LiveReader] Stopped after capturing " << packet_id << " IP/transport packets\n";
+}
+
 void DPIEngine::readerThreadFunc(const std::string& input_file) {
     PacketAnalyzer::PcapReader reader;
     
@@ -190,27 +335,7 @@ void DPIEngine::readerThreadFunc(const std::string& input_file) {
             continue;  // Skip unparseable packets
         }
         
-        // Only process IP packets with TCP/UDP
-        if (!parsed.has_ip || (!parsed.has_tcp && !parsed.has_udp)) {
-            continue;
-        }
-        
-        // Create packet job
-        PacketJob job = createPacketJob(raw, parsed, packet_id++);
-        
-        // Update global stats
-        stats_.total_packets++;
-        stats_.total_bytes += raw.data.size();
-        
-        if (parsed.has_tcp) {
-            stats_.tcp_packets++;
-        } else if (parsed.has_udp) {
-            stats_.udp_packets++;
-        }
-        
-        // Send to appropriate LB based on hash
-        LoadBalancer& lb = lb_manager_->getLBForPacket(job.tuple);
-        lb.getInputQueue().push(std::move(job));
+        dispatchParsedPacket(raw, parsed, packet_id);
     }
     
     std::cout << "[Reader] Finished reading " << packet_id << " packets\n";
@@ -300,7 +425,9 @@ void DPIEngine::handleOutput(const PacketJob& job, PacketAction action) {
     }
     
     stats_.forwarded_packets++;
-    output_queue_.push(job);
+    if (output_file_.is_open()) {
+        output_queue_.push(job);
+    }
 }
 
 bool DPIEngine::writeOutputHeader(const PacketAnalyzer::PcapGlobalHeader& header) {
