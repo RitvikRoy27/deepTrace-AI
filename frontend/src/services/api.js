@@ -3,39 +3,181 @@ const API_BASE_URL =
   "http://127.0.0.1:8000";
 
 export const HEALTH_ENDPOINT = `${API_BASE_URL}/api/health`;
+export const MONITOR_STREAM_ENDPOINT = `${API_BASE_URL}/api/monitor/stream`;
 
-export async function fetchBackendHealth({ timeoutMs = 4000 } = {}) {
+async function requestJson(url, options = {}, timeoutMs = 6000) {
   const controller = new AbortController();
   const timerId = setTimeout(() => controller.abort(), timeoutMs);
 
   try {
-    const response = await fetch(HEALTH_ENDPOINT, {
-      method: "GET",
+    const response = await fetch(url, {
+      ...options,
       headers: {
         Accept: "application/json",
+        ...(options.body ? { "Content-Type": "application/json" } : {}),
+        ...(options.headers || {}),
       },
       signal: controller.signal,
     });
 
+    const data = await response.json().catch(() => null);
     if (!response.ok) {
-      throw new Error(`HTTP ${response.status} ${response.statusText}`.trim());
+      const detail =
+        data?.detail || `HTTP ${response.status} ${response.statusText}`.trim();
+      throw new Error(detail);
     }
-
-    const data = await response.json();
-    if (!data || typeof data.status !== "string") {
-      throw new Error("Unexpected health payload received from backend.");
-    }
-
     return data;
   } catch (error) {
     if (error.name === "AbortError") {
-      throw new Error("Health check timed out after 4 seconds.");
+      throw new Error(`Request timed out (${url}).`);
     }
     if (error instanceof TypeError) {
-      throw new Error(`Unable to reach backend at ${HEALTH_ENDPOINT}`);
+      throw new Error(`Unable to reach backend at ${API_BASE_URL}`);
     }
     throw error;
   } finally {
     clearTimeout(timerId);
   }
+}
+
+export async function fetchBackendHealth({ timeoutMs = 4000 } = {}) {
+  const data = await requestJson(HEALTH_ENDPOINT, { method: "GET" }, timeoutMs);
+  if (!data || typeof data.status !== "string") {
+    throw new Error("Unexpected health payload received from backend.");
+  }
+  return data;
+}
+
+export async function fetchMonitorInterfaces() {
+  return requestJson(`${API_BASE_URL}/api/monitor/interfaces`, {
+    method: "GET",
+  });
+}
+
+export async function fetchMonitorStatus() {
+  return requestJson(`${API_BASE_URL}/api/monitor/status`, {
+    method: "GET",
+  });
+}
+
+export async function fetchMonitorStats() {
+  return requestJson(`${API_BASE_URL}/api/monitor/stats`, {
+    method: "GET",
+  });
+}
+
+export async function fetchMonitorPackets({ limit = 150, protocol, search } = {}) {
+  const params = new URLSearchParams({ limit: String(limit) });
+  if (protocol && protocol !== "ALL") params.set("protocol", protocol);
+  if (search && search.trim()) params.set("search", search.trim());
+  return requestJson(`${API_BASE_URL}/api/monitor/packets?${params.toString()}`, {
+    method: "GET",
+  });
+}
+
+export async function startMonitor(interfaceId) {
+  return requestJson(
+    `${API_BASE_URL}/api/monitor/start`,
+    {
+      method: "POST",
+      body: JSON.stringify({ interface: String(interfaceId) }),
+    },
+    10000
+  );
+}
+
+export async function stopMonitor() {
+  return requestJson(`${API_BASE_URL}/api/monitor/stop`, { method: "POST" }, 10000);
+}
+
+export async function fetchDpiSummary({ topN = 20 } = {}) {
+  const clampedTopN = Math.min(100, Math.max(1, Number(topN) || 20));
+  const params = new URLSearchParams({ top_n: String(clampedTopN) });
+  return requestJson(`${API_BASE_URL}/api/dpi/summary?${params.toString()}`, {
+    method: "GET",
+  });
+}
+
+export async function fetchDpiFlows({
+  limit = 100,
+  app,
+  protocol,
+  ipVersion,
+  inspectionSource,
+  state,
+  search,
+} = {}) {
+  const clampedLimit = Math.min(500, Math.max(1, Number(limit) || 100));
+  const params = new URLSearchParams({ limit: String(clampedLimit) });
+  if (app && app !== "ALL") params.set("app", app);
+  if (protocol && protocol !== "ALL") params.set("protocol", protocol);
+  if (ipVersion && ipVersion !== "ALL") params.set("ip_version", String(ipVersion));
+  if (inspectionSource && inspectionSource !== "ALL") {
+    params.set("inspection_source", inspectionSource);
+  }
+  if (state && state !== "ALL") params.set("state", state);
+  if (search && search.trim()) params.set("search", search.trim());
+  return requestJson(`${API_BASE_URL}/api/dpi/flows?${params.toString()}`, {
+    method: "GET",
+  });
+}
+
+export async function fetchDpiDomains({
+  limit = 50,
+  source = "all",
+  app,
+  search,
+} = {}) {
+  const clampedLimit = Math.min(300, Math.max(1, Number(limit) || 50));
+  const params = new URLSearchParams({ limit: String(clampedLimit) });
+  if (source && source !== "all") params.set("source", source);
+  if (app && app !== "ALL") params.set("app", app);
+  if (search && search.trim()) params.set("search", search.trim());
+  return requestJson(`${API_BASE_URL}/api/dpi/domains?${params.toString()}`, {
+    method: "GET",
+  });
+}
+
+export async function fetchDpiProtocols({
+  limit = 50,
+  kind = "all",
+  search,
+} = {}) {
+  const clampedLimit = Math.min(200, Math.max(1, Number(limit) || 50));
+  const params = new URLSearchParams({ limit: String(clampedLimit) });
+  if (kind && kind !== "all") params.set("kind", kind);
+  if (search && search.trim()) params.set("search", search.trim());
+  return requestJson(`${API_BASE_URL}/api/dpi/protocols?${params.toString()}`, {
+    method: "GET",
+  });
+}
+
+export async function fetchThreatSummary() {
+  return requestJson(`${API_BASE_URL}/api/threats/summary`, {
+    method: "GET",
+  });
+}
+
+export async function fetchThreatAlerts({
+  limit = 100,
+  status = "all",
+  severity = "ALL",
+  category = "ALL",
+  search,
+} = {}) {
+  const clampedLimit = Math.min(200, Math.max(1, Number(limit) || 100));
+  const params = new URLSearchParams({ limit: String(clampedLimit) });
+  if (status && status !== "all") params.set("status", status);
+  if (severity && severity !== "ALL") params.set("severity", severity);
+  if (category && category !== "ALL") params.set("category", category);
+  if (search && search.trim()) params.set("search", search.trim());
+  return requestJson(`${API_BASE_URL}/api/threats/alerts?${params.toString()}`, {
+    method: "GET",
+  });
+}
+
+export async function fetchThreatRules() {
+  return requestJson(`${API_BASE_URL}/api/threats/rules`, {
+    method: "GET",
+  });
 }

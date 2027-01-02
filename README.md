@@ -1,4 +1,4 @@
-<<<<<<< HEAD
+
 # DPI Engine - Deep Packet Inspection System
 
 
@@ -1125,7 +1125,44 @@ project 3/
    ```
 3. Open `http://127.0.0.1:5173` in your browser. The **Overview** page automatically calls `GET http://127.0.0.1:8000/api/health` and displays **Checking**, **Connected**, or **Disconnected** status.
 
-=======
-# deepTrace-AI
-this is my project about Deep Packet Inspection &amp; AI-Powered Network Security Platform based on the cyber security domain where i am also integrating machine learning , artificial intelligence , computer networks and web development concepts
->>>>>>> origin/main
+---
+
+## DeepTrace AI – Implemented Platform Modules
+
+### Live Windows-to-WSL2 Telemetry Pipeline
+
+```text
+Windows Network Adapter (Npcap)
+  -> Signed Wireshark dumpcap.exe (-P -w -)
+  -> WSL2 Ubuntu C++ DPI Engine (build-linux/dpi_engine --stdin --json-stream)
+  -> FastAPI LiveMonitorManager + DpiAggregator + ThreatDetector (port 8000)
+  -> React + Vite + Tailwind SOC Dashboard (port 5173)
+```
+
+### Key Platform Capabilities
+
+- **Live Network Monitor (`frontend/src/pages/LiveMonitorPage.jsx`, `backend/app/api/routes/monitor.py`)**:
+  - Starts and stops single-instance capture via Windows `dumpcap.exe` streamed into WSL2 `dpi_engine --stdin --json-stream`.
+  - Streams bounded packet metadata and aggregate statistics over Server-Sent Events (`GET /api/monitor/stream`) alongside `GET /api/monitor/interfaces`, `POST /api/monitor/start`, `POST /api/monitor/stop`, `GET /api/monitor/status`, `GET /api/monitor/stats`, and `GET /api/monitor/packets`.
+- **Deep Packet Inspection & Unified Protocol Tracking (`frontend/src/pages/DpiInspectionPage.jsx`, `backend/app/services/dpi_aggregator.py`, `backend/app/api/routes/dpi.py`)**:
+  - Supports IPv4 and IPv6 TCP/UDP canonical bidirectional flow tracking (`tcp_flags`, `payload_len`, `inspection_source`), application classification, DNS query/response metadata (`dns_qr`, `dns_rcode`, `dns_qtype`), TLS SNI / HTTP Host extraction, ICMP/ICMPv6, ARP requests/replies, and other Ethernet EtherTypes.
+  - Exposes `GET /api/dpi/summary`, `GET /api/dpi/flows`, `GET /api/dpi/domains`, and `GET /api/dpi/protocols`.
+- **Passive Threat Detection (`frontend/src/pages/ThreatDetectionPage.jsx`, `backend/app/services/threat_detector.py`, `backend/app/api/routes/threats.py`)**:
+  - Evaluates sliding-window heuristics passively (no automatic blocking) across `PORT_SCAN`, `EXCESSIVE_CONNECTIONS`, `SUSPICIOUS_DNS`, and `NETWORK_RECON` with bounded source/alert state, duplicate suppression, and `ACTIVE` -> `RESOLVED` lifecycle tracking.
+  - Exposes `GET /api/threats/summary`, `GET /api/threats/alerts`, and `GET /api/threats/rules`.
+- **SOC Dashboard Branding (`frontend/src/App.jsx`, `frontend/src/index.css`, `frontend/public/deeptrace-logo.webp`)**:
+  - Features stationary DeepTrace AI brand badges in the sidebar, mobile header, and overview card paired with a full-viewport glowing and roaming background emblem.
+
+### Verification Tests
+
+- **Backend unit & C++ integration tests**:
+  ```powershell
+  backend\.venv\Scripts\python.exe -m unittest discover -s backend\tests -v
+  ```
+- **C++ DNS extractor unit tests** (`tests/test_dns_extractor.cpp`) and Linux engine build (`build-linux/dpi_engine`).
+- **Frontend production build**:
+  ```powershell
+  cd frontend
+  npm run build
+  ```
+

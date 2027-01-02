@@ -32,6 +32,13 @@ export default function Header({ title, status, onRefresh, onOpenSidebar }) {
         >
           <MenuIcon className="h-5 w-5" />
         </button>
+        <div className="relative flex h-9 w-9 shrink-0 items-center justify-center overflow-hidden rounded-lg border border-cyan-400/40 bg-[#070d16] shadow-[0_0_16px_rgba(34,211,238,0.24)] lg:hidden">
+          <img
+            src="/deeptrace-logo.webp"
+            alt="DeepTrace AI"
+            className="deeptrace-logo-badge h-full w-full object-contain"
+          />
+        </div>
         <div>
           <h1 className="text-base font-semibold text-slate-100 sm:text-lg">
             {title}

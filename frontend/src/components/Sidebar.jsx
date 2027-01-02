@@ -3,7 +3,6 @@ import {
   InspectionIcon,
   MonitorIcon,
   OverviewIcon,
-  ShieldIcon,
   ThreatIcon,
 } from "./Icons.jsx";
 
@@ -26,14 +25,18 @@ export default function Sidebar({ activePage, onSelectPage, isOpen, onClose }) {
       )}
 
       <aside
-        className={`fixed inset-y-0 left-0 z-40 flex w-68 flex-col border-r border-slate-800/80 bg-[#0b111a] transition-transform duration-200 lg:static lg:translate-x-0 ${
+        className={`fixed inset-y-0 left-0 z-40 flex w-68 flex-col border-r border-slate-800/80 bg-[#0b111a]/88 backdrop-blur-md transition-transform duration-200 lg:static lg:translate-x-0 ${
           isOpen ? "translate-x-0" : "-translate-x-full"
         }`}
       >
-        <div className="flex h-16 items-center justify-between border-b border-slate-800/80 px-5">
+        <div className="flex h-18 items-center justify-between border-b border-slate-800/80 px-4">
           <div className="flex items-center gap-3">
-            <div className="flex h-9 w-9 items-center justify-center rounded-lg border border-cyan-500/30 bg-cyan-500/10 text-cyan-400 shadow-[0_0_20px_rgba(34,211,238,0.12)]">
-              <ShieldIcon className="h-5 w-5" />
+            <div className="relative flex h-11 w-11 shrink-0 items-center justify-center overflow-hidden rounded-xl border border-cyan-400/45 bg-[#070d16] shadow-[0_0_20px_rgba(34,211,238,0.25)]">
+              <img
+                src="/deeptrace-logo.webp"
+                alt="DeepTrace AI Logo"
+                className="deeptrace-logo-badge h-full w-full object-contain"
+              />
             </div>
             <div>
               <p className="text-sm font-semibold tracking-wide text-slate-100">

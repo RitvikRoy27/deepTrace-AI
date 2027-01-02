@@ -1,4 +1,3 @@
-import { ShieldIcon } from "../components/Icons.jsx";
 import StatusCard from "../components/StatusCard.jsx";
 
 export default function OverviewPage({
@@ -13,8 +12,12 @@ export default function OverviewPage({
       <section className="rounded-xl border border-slate-800/90 bg-gradient-to-br from-[#0d1522] via-[#0b111a] to-[#080d14] p-6">
         <div className="flex flex-col gap-4 md:flex-row md:items-center md:justify-between">
           <div className="flex items-start gap-4">
-            <div className="flex h-12 w-12 shrink-0 items-center justify-center rounded-xl border border-cyan-500/30 bg-cyan-500/10 text-cyan-400">
-              <ShieldIcon className="h-6 w-6" />
+            <div className="flex h-14 w-14 shrink-0 items-center justify-center overflow-hidden rounded-xl border border-cyan-400/45 bg-[#070d16] shadow-[0_0_24px_rgba(34,211,238,0.28)]">
+              <img
+                src="/deeptrace-logo.webp"
+                alt="DeepTrace AI Logo"
+                className="deeptrace-logo-badge h-full w-full object-contain"
+              />
             </div>
             <div>
               <span className="inline-block rounded-full border border-teal-500/30 bg-teal-500/10 px-2.5 py-0.5 text-[11px] font-medium text-teal-300">
