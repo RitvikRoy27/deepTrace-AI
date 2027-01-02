@@ -1,29 +1,52 @@
 #include "types.h"
+#include "packet_parser.h"
 #include <sstream>
 #include <iomanip>
 #include <algorithm>
 #include <cctype>
+#include <cstring>
 
 namespace DPI {
 
+IPAddress IPAddress::fromIPv4(uint32_t ipv4) {
+    IPAddress addr;
+    addr.version = 4;
+    std::memcpy(addr.bytes.data(), &ipv4, 4);
+    return addr;
+}
+
+IPAddress IPAddress::fromIPv6(const uint8_t* addr16) {
+    IPAddress addr;
+    addr.version = 6;
+    if (addr16) {
+        std::memcpy(addr.bytes.data(), addr16, 16);
+    }
+    return addr;
+}
+
+uint32_t IPAddress::toIPv4() const {
+    if (version != 4) return 0;
+    uint32_t ipv4 = 0;
+    std::memcpy(&ipv4, bytes.data(), 4);
+    return ipv4;
+}
+
+std::string IPAddress::toString() const {
+    if (version == 4) {
+        return PacketAnalyzer::PacketParser::ipToString(toIPv4());
+    }
+    if (version == 6) {
+        return PacketAnalyzer::PacketParser::ipv6ToString(bytes.data());
+    }
+    return "0.0.0.0";
+}
+
 std::string FiveTuple::toString() const {
     std::ostringstream ss;
-    
-    // Format IP addresses
-    auto formatIP = [](uint32_t ip) {
-        std::ostringstream s;
-        s << ((ip >> 0) & 0xFF) << "."
-          << ((ip >> 8) & 0xFF) << "."
-          << ((ip >> 16) & 0xFF) << "."
-          << ((ip >> 24) & 0xFF);
-        return s.str();
-    };
-    
-    ss << formatIP(src_ip) << ":" << src_port
+    ss << src_ip.toString() << ":" << src_port
        << " -> "
-       << formatIP(dst_ip) << ":" << dst_port
+       << dst_ip.toString() << ":" << dst_port
        << " (" << (protocol == 6 ? "TCP" : protocol == 17 ? "UDP" : "?") << ")";
-    
     return ss.str();
 }
 
@@ -56,6 +79,18 @@ std::string appTypeToString(AppType type) {
     }
 }
 
+std::string inspectionSourceToString(InspectionSource source) {
+    switch (source) {
+        case InspectionSource::PORT_FALLBACK: return "PORT_FALLBACK";
+        case InspectionSource::TLS_SNI:       return "TLS_SNI";
+        case InspectionSource::HTTP_HOST:     return "HTTP_HOST";
+        case InspectionSource::DNS_QUERY:     return "DNS_QUERY";
+        case InspectionSource::QUIC_SNI:      return "QUIC_SNI";
+        case InspectionSource::NONE:
+        default:                              return "NONE";
+    }
+}
+
 // Map SNI/domain to application type
 AppType sniToAppType(const std::string& sni) {
     if (sni.empty()) return AppType::UNKNOWN;
@@ -65,22 +100,21 @@ AppType sniToAppType(const std::string& sni) {
     std::transform(lower_sni.begin(), lower_sni.end(), lower_sni.begin(),
                    [](unsigned char c) { return std::tolower(c); });
     
-    // Check for known patterns
-    // Google (including YouTube, which is owned by Google)
+    // Check YouTube before Google so yt3.ggpht matches YouTube instead of Google's ggpht
+    if (lower_sni.find("youtube") != std::string::npos ||
+        lower_sni.find("ytimg") != std::string::npos ||
+        lower_sni.find("youtu.be") != std::string::npos ||
+        lower_sni.find("yt3.ggpht") != std::string::npos) {
+        return AppType::YOUTUBE;
+    }
+
+    // Google
     if (lower_sni.find("google") != std::string::npos ||
         lower_sni.find("gstatic") != std::string::npos ||
         lower_sni.find("googleapis") != std::string::npos ||
         lower_sni.find("ggpht") != std::string::npos ||
         lower_sni.find("gvt1") != std::string::npos) {
         return AppType::GOOGLE;
-    }
-    
-    // YouTube
-    if (lower_sni.find("youtube") != std::string::npos ||
-        lower_sni.find("ytimg") != std::string::npos ||
-        lower_sni.find("youtu.be") != std::string::npos ||
-        lower_sni.find("yt3.ggpht") != std::string::npos) {
-        return AppType::YOUTUBE;
     }
     
     // Facebook/Meta

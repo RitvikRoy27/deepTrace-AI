@@ -225,35 +225,90 @@ std::optional<std::string> DNSExtractor::extractQuery(const uint8_t* payload, si
     if (!isDNSQuery(payload, length)) {
         return std::nullopt;
     }
-    
-    // DNS query starts at byte 12
+    return extractDomain(payload, length);
+}
+
+std::optional<DNSExtractor::DNSInfo> DNSExtractor::parse(const uint8_t* payload, size_t length) {
+    // Minimum DNS header is 12 bytes
+    if (!payload || length < 12) {
+        return std::nullopt;
+    }
+
+    // Standard query/response (opcode == 0) with at least one question
+    uint8_t opcode = (payload[2] >> 3) & 0x0F;
+    if (opcode != 0) {
+        return std::nullopt;
+    }
+    uint16_t qdcount = (static_cast<uint16_t>(payload[4]) << 8) | payload[5];
+    if (qdcount == 0) {
+        return std::nullopt;
+    }
+
+    DNSInfo info;
+    info.qr = (payload[2] >> 7) & 0x01;
+    info.rcode = (info.qr == 1) ? (payload[3] & 0x0F) : 0;
+
+    // Parse first question QNAME cleanly with strict bounds checks
     size_t offset = 12;
-    std::string domain;
-    
+    bool terminated = false;
+
     while (offset < length) {
         uint8_t label_length = payload[offset];
-        
+
         if (label_length == 0) {
-            // End of domain name
+            offset++;
+            terminated = true;
             break;
         }
-        
+
+        if ((label_length & 0xC0) == 0xC0) {
+            // DNS name compression pointer (2 bytes)
+            if (offset + 2 > length) {
+                return std::nullopt;
+            }
+            offset += 2;
+            terminated = true;
+            break;
+        }
+
         if (label_length > 63) {
-            // Compression pointer or invalid
-            break;
+            // Reserved/invalid label length bits
+            return std::nullopt;
         }
-        
+
         offset++;
-        if (offset + label_length > length) break;
-        
-        if (!domain.empty()) {
-            domain += '.';
+        if (offset + label_length > length) {
+            return std::nullopt;
         }
-        domain += std::string(reinterpret_cast<const char*>(payload + offset), label_length);
+
+        if (!info.domain.empty()) {
+            info.domain += '.';
+        }
+        if (info.domain.size() + label_length > 253) {
+            return std::nullopt;
+        }
+        info.domain.append(reinterpret_cast<const char*>(payload + offset), label_length);
         offset += label_length;
     }
-    
-    return domain.empty() ? std::nullopt : std::optional<std::string>(domain);
+
+    if (!terminated || info.domain.empty()) {
+        return std::nullopt;
+    }
+
+    // Extract QTYPE (2 bytes right after QNAME) if present within bounds
+    if (offset + 2 <= length) {
+        info.qtype = (static_cast<uint16_t>(payload[offset]) << 8) | payload[offset + 1];
+    }
+
+    return info;
+}
+
+std::optional<std::string> DNSExtractor::extractDomain(const uint8_t* payload, size_t length) {
+    auto parsed = parse(payload, length);
+    if (!parsed) {
+        return std::nullopt;
+    }
+    return parsed->domain;
 }
 
 // ============================================================================
@@ -287,8 +342,8 @@ std::optional<std::string> QUICSNIExtractor::extract(const uint8_t* payload, siz
     }
     
     // Search for TLS Client Hello pattern within the QUIC packet
-    // Look for the handshake type byte followed by SNI extension
-    for (size_t i = 0; i + 50 < length; i++) {
+    // Start at offset 5 so (payload + i - 5) never underflows the buffer
+    for (size_t i = 5; i + 50 < length; i++) {
         if (payload[i] == 0x01) {  // Client Hello handshake type
             // Try to extract SNI starting from here
             auto result = SNIExtractor::extract(payload + i - 5, length - i + 5);

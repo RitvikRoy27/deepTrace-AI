@@ -17,6 +17,11 @@
 #include "dpi_engine.h"
 #include "live_capture.h"
 
+#ifdef _WIN32
+#include <fcntl.h>
+#include <io.h>
+#endif
+
 using namespace DPI;
 
 namespace {
@@ -97,11 +102,17 @@ Usage:
     )" << program << R"( --list-interfaces
     )" << program << R"( --live <interface> [options]
 
-Live Mode Options:
+  Stream mode (continuous PCAP via stdin, e.g. dumpcap.exe -F pcap -w -):
+    )" << program << R"( --stdin [options]
+
+Live & Stream Mode Options:
   --list-interfaces      List available Npcap capture interfaces
   --live <interface>     Capture live packets (index, description, or device name)
+  --stdin                Read continuous PCAP packet stream from standard input
   --output <file.pcap>   Optional output PCAP file for forwarded packets
-  --duration <seconds>   Stop live capture automatically after N seconds
+  --duration <seconds>   Stop capture/stream automatically after N seconds
+  --stats-interval <sec> Live status interval in stream mode (default: 5, 0=off)
+  --json-stream          Emit NDJSON packet and stats telemetry to stdout
 
 Filtering & Engine Options:
   --block-ip <ip>        Block packets from source IP
@@ -130,10 +141,13 @@ int main(int argc, char* argv[]) {
 
     bool list_interfaces = false;
     bool live_mode = false;
+    bool stdin_mode = false;
     std::string live_interface;
     std::string input_file;
     std::string output_file;
     int duration_seconds = 0;
+    int stats_interval_seconds = 5;
+    bool stats_interval_set = false;
 
     DPIEngine::Config config;
     config.num_load_balancers = 2;
@@ -156,10 +170,20 @@ int main(int argc, char* argv[]) {
         } else if (arg == "--live" && i + 1 < argc) {
             live_mode = true;
             live_interface = argv[++i];
+        } else if (arg == "--stdin") {
+            stdin_mode = true;
         } else if ((arg == "--output" || arg == "-o") && i + 1 < argc) {
             output_file = argv[++i];
         } else if (arg == "--duration" && i + 1 < argc) {
             duration_seconds = std::stoi(argv[++i]);
+        } else if (arg == "--stats-interval" && i + 1 < argc) {
+            stats_interval_seconds = std::stoi(argv[++i]);
+            stats_interval_set = true;
+        } else if (arg == "--json-stream") {
+            config.json_stream = true;
+            if (!stats_interval_set) {
+                stats_interval_seconds = 1;
+            }
         } else if (arg == "--block-ip" && i + 1 < argc) {
             block_ips.push_back(argv[++i]);
         } else if (arg == "--block-app" && i + 1 < argc) {
@@ -187,12 +211,17 @@ int main(int argc, char* argv[]) {
         return printInterfaces();
     }
 
+    if (live_mode && stdin_mode) {
+        std::cerr << "Error: --live and --stdin cannot be used together\n";
+        return 1;
+    }
+
     if (live_mode) {
         if (live_interface.empty()) {
             std::cerr << "Error: --live requires an interface name or index\n";
             return 1;
         }
-    } else {
+    } else if (!stdin_mode) {
         if (positional.size() < 2) {
             printUsage(argv[0]);
             return 1;
@@ -226,6 +255,50 @@ int main(int argc, char* argv[]) {
 
     for (const auto& domain : block_domains) {
         engine.blockDomain(domain);
+    }
+
+    if (stdin_mode) {
+#ifdef _WIN32
+        _setmode(_fileno(stdin), _O_BINARY);
+#else
+        std::ios::sync_with_stdio(false);
+        std::cin.tie(nullptr);
+        std::cin.rdbuf()->pubsetbuf(nullptr, 0);
+#endif
+        g_active_engine.store(&engine);
+#ifndef _WIN32
+        struct sigaction sa{};
+        sa.sa_handler = signalStopHandler;
+        sigemptyset(&sa.sa_mask);
+        sigaction(SIGINT, &sa, nullptr);
+        sigaction(SIGTERM, &sa, nullptr);
+#else
+        std::signal(SIGINT, signalStopHandler);
+        SetConsoleCtrlHandler(consoleCtrlHandler, TRUE);
+#endif
+        bool ok = engine.processStream(
+            std::cin,
+            "stdin",
+            output_file,
+            duration_seconds,
+            stats_interval_seconds
+        );
+#ifdef _WIN32
+        SetConsoleCtrlHandler(consoleCtrlHandler, FALSE);
+#endif
+        g_active_engine.store(nullptr);
+
+        if (!ok) {
+            std::cerr << "Stream processing failed\n";
+            return 1;
+        }
+        if (!config.json_stream) {
+            std::cout << "\nStream processing complete!\n";
+            if (!output_file.empty()) {
+                std::cout << "Output written to: " << output_file << "\n";
+            }
+        }
+        return 0;
     }
 
     if (live_mode) {

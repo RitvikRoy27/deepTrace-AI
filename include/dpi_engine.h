@@ -13,7 +13,9 @@
 #include <thread>
 #include <atomic>
 #include <fstream>
+#include <istream>
 #include <mutex>
+#include <unordered_map>
 
 namespace DPI {
 
@@ -60,6 +62,7 @@ public:
         size_t queue_size = 10000;
         std::string rules_file;
         bool verbose = false;
+        bool json_stream = false;
     };
     
     DPIEngine(const Config& config);
@@ -80,6 +83,14 @@ public:
     bool processLive(const std::string& interface_name,
                      const std::string& output_file = "",
                      int duration_seconds = 0);
+
+    // Process a continuous binary PCAP stream (e.g. dumpcap.exe -F pcap -w - | dpi_engine --stdin).
+    // output_file is optional; duration_seconds <= 0 runs until stream EOF or requestStop().
+    bool processStream(std::istream& input_stream,
+                       const std::string& source_name = "<stdin>",
+                       const std::string& output_file = "",
+                       int duration_seconds = 0,
+                       int stats_interval_seconds = 5);
 
     // Thread-safe request to stop an active capture (e.g. from Ctrl+C handler)
     void requestStop();
@@ -157,9 +168,18 @@ private:
     std::thread output_thread_;
     std::ofstream output_file_;
     std::mutex output_mutex_;
+    mutable std::mutex json_mutex_;
     
     // Statistics
     DPIStats stats_;
+    struct ProtocolCounter {
+        uint64_t packets = 0;
+        uint64_t bytes = 0;
+    };
+    mutable std::mutex proto_mutex_;
+    std::unordered_map<uint16_t, ProtocolCounter> ethertype_stats_;
+    std::unordered_map<std::string, ProtocolCounter> unsupported_stats_;
+    static constexpr size_t MAX_PROTO_BUCKETS = 64;
     
     // Control
     std::atomic<bool> running_{false};
@@ -179,13 +199,24 @@ private:
     
     // Write a packet to output file
     void writeOutputPacket(const PacketJob& job);
+    void writeRawOutputPacket(const PacketAnalyzer::RawPacket& raw);
+    void recordEtherType(uint16_t ether_type, size_t packet_bytes);
+    void recordUnsupportedProtocol(const std::string& label, size_t packet_bytes);
     
     // Reader functions
     void readerThreadFunc(const std::string& input_file);
     void liveReaderThreadFunc(int duration_seconds);
+    void streamReaderThreadFunc(std::istream* input_stream,
+                                const std::string& source_name,
+                                int duration_seconds);
     void dispatchParsedPacket(const PacketAnalyzer::RawPacket& raw,
                               const PacketAnalyzer::ParsedPacket& parsed,
                               uint32_t& packet_id);
+    void emitJsonPacket(const PacketJob& job, PacketAction action);
+    void emitJsonOtherPacket(uint32_t packet_id,
+                             const PacketAnalyzer::RawPacket& raw,
+                             const PacketAnalyzer::ParsedPacket& parsed);
+    void emitJsonStats() const;
     
     // Convert ParsedPacket to PacketJob
     PacketJob createPacketJob(const PacketAnalyzer::RawPacket& raw,

@@ -69,10 +69,16 @@ void LoadBalancer::run() {
 }
 
 int LoadBalancer::selectFP(const FiveTuple& tuple) {
-    // Hash the five-tuple and map to one of our FPs
+    // Hash canonical 5-tuple so both directions hit the same FP, then apply a
+    // secondary bit-mix so Stage-2 FP selection is independent of Stage-1 LB modulo.
     FiveTupleHash hasher;
-    size_t hash = hasher(tuple);
-    return hash % num_fps_;
+    uint64_t hash = static_cast<uint64_t>(hasher(tuple.canonical()));
+    hash ^= (hash >> 30);
+    hash *= 0xbf58476d1ce4e5b9ULL;
+    hash ^= (hash >> 27);
+    hash *= 0x94d049bb133111ebULL;
+    hash ^= (hash >> 31);
+    return static_cast<int>(hash % static_cast<uint64_t>(num_fps_));
 }
 
 LoadBalancer::LBStats LoadBalancer::getStats() const {
@@ -126,9 +132,9 @@ void LBManager::stopAll() {
 }
 
 LoadBalancer& LBManager::getLBForPacket(const FiveTuple& tuple) {
-    // First level of load balancing: select LB based on hash
+    // First level of load balancing: hash canonical 5-tuple for bidirectional affinity
     FiveTupleHash hasher;
-    size_t hash = hasher(tuple);
+    size_t hash = hasher(tuple.canonical());
     int lb_index = hash % lbs_.size();
     return *lbs_[lb_index];
 }

@@ -98,8 +98,21 @@ public:
 // ============================================================================
 class DNSExtractor {
 public:
+    struct DNSInfo {
+        std::string domain;
+        uint8_t qr = 0;       // 0 = query, 1 = response
+        uint8_t rcode = 0;    // DNS response code (0=NOERROR, 2=SERVFAIL, 3=NXDOMAIN)
+        uint16_t qtype = 0;   // DNS question QTYPE (1=A, 28=AAAA, etc.)
+    };
+
+    // Parse full question metadata (qr, rcode, qtype, domain) with bounds checks
+    static std::optional<DNSInfo> parse(const uint8_t* payload, size_t length);
+
     // Extract queried domain from DNS request
     static std::optional<std::string> extractQuery(const uint8_t* payload, size_t length);
+
+    // Extract question domain name from either a DNS query or DNS response
+    static std::optional<std::string> extractDomain(const uint8_t* payload, size_t length);
     
     // Check if this is a DNS query (not response)
     static bool isDNSQuery(const uint8_t* payload, size_t length);

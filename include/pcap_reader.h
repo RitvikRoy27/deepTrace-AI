@@ -5,13 +5,14 @@
 #include <string>
 #include <vector>
 #include <fstream>
+#include <istream>
 
 namespace PacketAnalyzer {
 
 // PCAP Global Header (24 bytes)
 // This is at the very beginning of every .pcap file
 struct PcapGlobalHeader {
-    uint32_t magic_number;   // 0xa1b2c3d4 (or swapped for big-endian)
+    uint32_t magic_number;   // 0xa1b2c3d4 / 0xa1b23c4d (or byte-swapped)
     uint16_t version_major;  // Usually 2
     uint16_t version_minor;  // Usually 4
     int32_t  thiszone;       // GMT offset (usually 0)
@@ -35,7 +36,7 @@ struct RawPacket {
     std::vector<uint8_t> data;  // The actual packet bytes
 };
 
-// Class to read PCAP files
+// Class to read PCAP files and continuous PCAP streams
 class PcapReader {
 public:
     PcapReader() = default;
@@ -43,8 +44,13 @@ public:
 
     // Open a pcap file for reading
     bool open(const std::string& filename);
+
+    // Attach to an already-open binary input stream (e.g. std::cin for live pipe)
+    bool openStream(std::istream& stream,
+                    const std::string& source_name = "<stdin>",
+                    bool quiet = false);
     
-    // Close the file
+    // Close the file/stream
     void close();
     
     // Read the next packet, returns false if no more packets
@@ -53,17 +59,24 @@ public:
     // Get the global header info
     const PcapGlobalHeader& getGlobalHeader() const { return global_header_; }
     
-    // Check if file is open
-    bool isOpen() const { return file_.is_open(); }
+    // Check if file or stream is open
+    bool isOpen() const { return stream_ != nullptr && (stream_ != &file_ || file_.is_open()); }
     
     // Check if we need to swap byte order
     bool needsByteSwap() const { return needs_byte_swap_; }
 
+    // Check if timestamps in the source PCAP use nanosecond precision
+    bool isNanosecond() const { return is_nanosecond_; }
+
 private:
     std::ifstream file_;
-    PcapGlobalHeader global_header_;
+    std::istream* stream_ = nullptr;
+    PcapGlobalHeader global_header_{};
     bool needs_byte_swap_ = false;
+    bool is_nanosecond_ = false;
     
+    bool readGlobalHeader(const std::string& source_name, bool quiet = false);
+
     // Helper to swap bytes if needed
     uint16_t maybeSwap16(uint16_t value);
     uint32_t maybeSwap32(uint32_t value);

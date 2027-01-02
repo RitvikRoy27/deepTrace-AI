@@ -4,6 +4,7 @@
 #include "types.h"
 #include <unordered_map>
 #include <shared_mutex>
+#include <mutex>
 #include <vector>
 #include <chrono>
 #include <functional>
@@ -39,7 +40,10 @@ public:
     void updateConnection(Connection* conn, size_t packet_size, bool is_outbound);
     
     // Mark connection as classified
-    void classifyConnection(Connection* conn, AppType app, const std::string& sni);
+    void classifyConnection(Connection* conn,
+                            AppType app,
+                            const std::string& sni,
+                            InspectionSource source = InspectionSource::NONE);
     
     // Mark connection as blocked
     void blockConnection(Connection* conn);
@@ -77,10 +81,9 @@ private:
     int fp_id_;
     size_t max_connections_;
     
-    // Connection table
-    // Note: FiveTuple hash ensures consistent mapping, so we don't need
-    // to handle bidirectional flows specially here
+    // Connection table keyed by canonical bidirectional FiveTuple
     std::unordered_map<FiveTuple, Connection, FiveTupleHash> connections_;
+    mutable std::mutex mutex_;
     
     // Statistics
     size_t total_seen_ = 0;
@@ -102,11 +105,31 @@ public:
     void registerTracker(int fp_id, ConnectionTracker* tracker);
     
     // Get aggregated statistics
+    struct AppMetrics {
+        uint64_t flows = 0;
+        uint64_t packets = 0;
+        uint64_t bytes = 0;
+    };
+
+    struct DomainMetrics {
+        std::string domain;
+        AppType app = AppType::UNKNOWN;
+        uint64_t flows = 0;
+        uint64_t packets = 0;
+        uint64_t bytes = 0;
+    };
+
     struct GlobalStats {
         size_t total_active_connections;
         size_t total_connections_seen;
+        size_t ipv4_flows = 0;
+        size_t ipv6_flows = 0;
+        size_t tcp_flows = 0;
+        size_t udp_flows = 0;
         std::unordered_map<AppType, size_t> app_distribution;
         std::vector<std::pair<std::string, size_t>> top_domains;
+        std::unordered_map<AppType, AppMetrics> app_metrics;
+        std::vector<DomainMetrics> top_domain_metrics;
     };
     
     GlobalStats getGlobalStats() const;

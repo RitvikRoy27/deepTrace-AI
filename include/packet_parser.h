@@ -65,25 +65,46 @@ struct ParsedPacket {
     
     // IP layer (if present)
     bool has_ip = false;
-    uint8_t ip_version;
+    uint8_t ip_version = 0;
     std::string src_ip;
     std::string dest_ip;
-    uint8_t protocol;          // TCP=6, UDP=17, ICMP=1
-    uint8_t ttl;
+    std::array<uint8_t, 16> src_ip_bytes{};
+    std::array<uint8_t, 16> dest_ip_bytes{};
+    uint8_t protocol = 0;      // TCP=6, UDP=17, ICMP=1, ICMPv6=58
+    uint8_t ttl = 0;
+    size_t ip_header_offset = 0;
     
     // Transport layer (if present)
     bool has_tcp = false;
     bool has_udp = false;
-    uint16_t src_port;
-    uint16_t dest_port;
+    bool has_icmp = false;
+    uint16_t src_port = 0;
+    uint16_t dest_port = 0;
+    size_t transport_header_offset = 0;
     
     // TCP-specific
-    uint8_t tcp_flags;
-    uint32_t seq_number;
-    uint32_t ack_number;
+    uint8_t tcp_flags = 0;
+    uint32_t seq_number = 0;
+    uint32_t ack_number = 0;
+
+    // ICMP / ICMPv6-specific
+    uint8_t icmp_type = 0;
+    uint8_t icmp_code = 0;
+    bool icmp_has_id_seq = false;
+    uint16_t icmp_id = 0;
+    uint16_t icmp_seq = 0;
+
+    // ARP-specific
+    bool has_arp = false;
+    uint16_t arp_opcode = 0;   // 1 = request, 2 = reply
+    std::string arp_sender_mac;
+    std::string arp_sender_ip;
+    std::string arp_target_mac;
+    std::string arp_target_ip;
     
     // Payload
-    size_t payload_length;
+    size_t payload_offset = 0;
+    size_t payload_length = 0;
     const uint8_t* payload_data = nullptr;  // Points into original packet
 };
 
@@ -96,14 +117,19 @@ public:
     // Helper functions to convert to human-readable strings
     static std::string macToString(const uint8_t* mac);
     static std::string ipToString(uint32_t ip);
+    static std::string ipv6ToString(const uint8_t* addr16);
     static std::string protocolToString(uint8_t protocol);
+    static std::string etherTypeToString(uint16_t ether_type);
     static std::string tcpFlagsToString(uint8_t flags);
     
 private:
     static bool parseEthernet(const uint8_t* data, size_t len, ParsedPacket& parsed, size_t& offset);
     static bool parseIPv4(const uint8_t* data, size_t len, ParsedPacket& parsed, size_t& offset);
+    static bool parseIPv6(const uint8_t* data, size_t len, ParsedPacket& parsed, size_t& offset);
     static bool parseTCP(const uint8_t* data, size_t len, ParsedPacket& parsed, size_t& offset);
     static bool parseUDP(const uint8_t* data, size_t len, ParsedPacket& parsed, size_t& offset);
+    static bool parseICMP(const uint8_t* data, size_t len, ParsedPacket& parsed, size_t& offset, bool is_v6);
+    static bool parseARP(const uint8_t* data, size_t len, ParsedPacket& parsed, size_t& offset);
 };
 
 // TCP Flag constants
@@ -121,6 +147,7 @@ namespace Protocol {
     constexpr uint8_t ICMP = 1;
     constexpr uint8_t TCP = 6;
     constexpr uint8_t UDP = 17;
+    constexpr uint8_t ICMPV6 = 58;
 }
 
 // EtherType values
