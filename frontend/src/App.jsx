@@ -1,80 +1,164 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import Header from "./components/Header.jsx";
-import Sidebar, { NAV_ITEMS } from "./components/Sidebar.jsx";
 import DpiInspectionPage from "./pages/DpiInspectionPage.jsx";
 import LiveMonitorPage from "./pages/LiveMonitorPage.jsx";
 import ModulePage from "./pages/ModulePage.jsx";
 import OverviewPage from "./pages/OverviewPage.jsx";
 import ThreatDetectionPage from "./pages/ThreatDetectionPage.jsx";
-import { fetchBackendHealth } from "./services/api.js";
+import {
+  fetchBackendHealth,
+  fetchMonitorStatus,
+  fetchThreatSummary,
+  isBackendConnectionError,
+} from "./services/api.js";
+
+const EMPTY_SHELL_TELEMETRY = {
+  captureActive: false,
+  activeAlertsCount: 0,
+};
 
 export default function App() {
   const [activePage, setActivePage] = useState("overview");
-  const [sidebarOpen, setSidebarOpen] = useState(false);
+  const [investigateAlertId, setInvestigateAlertId] = useState(null);
 
   const [status, setStatus] = useState("checking");
   const [healthData, setHealthData] = useState(null);
   const [error, setError] = useState("");
   const [lastChecked, setLastChecked] = useState("");
 
-  const checkHealth = useCallback(async () => {
-    setStatus("checking");
-    setError("");
+  const [shellTelemetry, setShellTelemetry] = useState(EMPTY_SHELL_TELEMETRY);
+  const healthInFlightRef = useRef(false);
+  const telemetryInFlightRef = useRef(false);
+
+  const checkHealth = useCallback(async ({ silent = false } = {}) => {
+    if (healthInFlightRef.current) return;
+    healthInFlightRef.current = true;
+    if (!silent) {
+      setStatus("checking");
+      setError("");
+    }
 
     try {
       const data = await fetchBackendHealth();
       setHealthData(data);
       setStatus("connected");
+      setError("");
       setLastChecked(new Date().toLocaleTimeString());
     } catch (err) {
       setHealthData(null);
       setStatus("disconnected");
+      setShellTelemetry(EMPTY_SHELL_TELEMETRY);
       setError(err instanceof Error ? err.message : "Backend request failed");
       setLastChecked(new Date().toLocaleTimeString());
+    } finally {
+      healthInFlightRef.current = false;
     }
   }, []);
+
+  const syncShellTelemetry = useCallback(async () => {
+    if (
+      status !== "connected" ||
+      document.hidden ||
+      telemetryInFlightRef.current
+    ) {
+      return;
+    }
+    telemetryInFlightRef.current = true;
+    try {
+      const [mStatus, tSum] = await Promise.all([
+        fetchMonitorStatus(),
+        fetchThreatSummary(),
+      ]);
+      setShellTelemetry({
+        captureActive: Boolean(mStatus?.is_active),
+        activeAlertsCount: Number(tSum?.active_alerts || 0),
+      });
+    } catch (err) {
+      if (isBackendConnectionError(err)) {
+        setHealthData(null);
+        setStatus("disconnected");
+        setShellTelemetry(EMPTY_SHELL_TELEMETRY);
+        setError(err instanceof Error ? err.message : "Backend request failed");
+        setLastChecked(new Date().toLocaleTimeString());
+      }
+    } finally {
+      telemetryInFlightRef.current = false;
+    }
+  }, [status]);
 
   useEffect(() => {
     checkHealth();
   }, [checkHealth]);
 
-  const activeNavItem =
-    NAV_ITEMS.find((item) => item.id === activePage) ?? NAV_ITEMS[0];
+  useEffect(() => {
+    if (status === "connected") {
+      syncShellTelemetry();
+      const timer = setInterval(syncShellTelemetry, 4000);
+      return () => clearInterval(timer);
+    }
+    if (status === "disconnected") {
+      const retryTimer = setInterval(() => {
+        if (!document.hidden) {
+          checkHealth({ silent: true });
+        }
+      }, 4500);
+      const handleVisibility = () => {
+        if (!document.hidden) {
+          checkHealth({ silent: true });
+        }
+      };
+      document.addEventListener("visibilitychange", handleVisibility);
+      return () => {
+        clearInterval(retryTimer);
+        document.removeEventListener("visibilitychange", handleVisibility);
+      };
+    }
+    return undefined;
+  }, [status, checkHealth, syncShellTelemetry]);
+
+  const handleSelectPage = (pageId) => {
+    if (pageId !== "threat-detection") {
+      setInvestigateAlertId(null);
+    }
+    setActivePage(pageId);
+  };
+
+  const handleInvestigateAlert = (alertId) => {
+    setInvestigateAlertId(alertId);
+    setActivePage("threat-detection");
+  };
 
   return (
-    <div className="relative flex min-h-screen bg-[#060a10] text-slate-100">
-      {/* Global full-website background layer: glowing & wobbling logo roaming across viewport */}
+    <div className="relative flex min-h-screen flex-col bg-dark-surface text-dark-on-surface">
+      {/* Preserved full-website animated DeepTrace AI background logo (subtle behind readable surfaces) */}
       <div
         className="pointer-events-none fixed inset-0 z-0 overflow-hidden select-none"
         aria-hidden="true"
       >
-        <div className="deeptrace-roam-stage relative h-72 w-72 sm:h-[24rem] sm:w-[24rem] lg:h-[28rem] lg:w-[28rem]">
-          <div className="deeptrace-bg-aura absolute inset-4 rounded-full bg-radial from-cyan-400/40 via-sky-500/20 to-transparent blur-3xl" />
+        <div className="deeptrace-roam-stage relative h-72 w-72 sm:h-[22rem] sm:w-[22rem] lg:h-[25rem] lg:w-[25rem]">
+          <div className="deeptrace-bg-aura absolute inset-6 rounded-full bg-radial from-cyan-400/20 via-blue-500/10 to-transparent blur-3xl" />
           <img
             src="/deeptrace-logo.webp"
             alt=""
-            className="deeptrace-bg-logo relative h-full w-full object-contain opacity-70"
+            className="deeptrace-bg-logo relative h-full w-full object-contain opacity-25"
           />
         </div>
       </div>
 
-      <Sidebar
-        activePage={activePage}
-        onSelectPage={setActivePage}
-        isOpen={sidebarOpen}
-        onClose={() => setSidebarOpen(false)}
-      />
-
-      <div className="relative z-10 flex min-w-0 flex-1 flex-col overflow-x-hidden">
+      <div className="relative z-10 flex min-w-0 flex-1 flex-col">
         <Header
-          title={activeNavItem.label}
+          activePage={activePage}
+          onSelectPage={handleSelectPage}
           status={status}
-          onRefresh={checkHealth}
-          onOpenSidebar={() => setSidebarOpen(true)}
+          captureActive={shellTelemetry.captureActive}
+          activeAlertsCount={shellTelemetry.activeAlertsCount}
+          onRefresh={() => {
+            checkHealth();
+            syncShellTelemetry();
+          }}
         />
 
-        <main className="deeptrace-dashboard-canvas relative mx-auto w-full max-w-7xl flex-1 p-4 sm:p-6">
-          <div className="relative z-10">
+        <div className="flex min-w-0 flex-1 flex-col">
           {activePage === "overview" ? (
             <OverviewPage
               status={status}
@@ -82,29 +166,35 @@ export default function App() {
               error={error}
               lastChecked={lastChecked}
               onRetry={checkHealth}
+              onOpenLiveMonitor={() => handleSelectPage("live-monitor")}
+              onOpenDpiInspection={() => handleSelectPage("dpi-inspection")}
+              onOpenThreatDetection={() => handleSelectPage("threat-detection")}
+              onInvestigateAlert={handleInvestigateAlert}
             />
           ) : activePage === "live-monitor" ? (
             <LiveMonitorPage />
           ) : activePage === "dpi-inspection" ? (
             <DpiInspectionPage
               backendStatus={status}
-              onOpenLiveMonitor={() => setActivePage("live-monitor")}
+              onOpenLiveMonitor={() => handleSelectPage("live-monitor")}
               onRetryConnection={checkHealth}
             />
           ) : activePage === "threat-detection" ? (
             <ThreatDetectionPage
               backendStatus={status}
-              onOpenLiveMonitor={() => setActivePage("live-monitor")}
+              captureActive={shellTelemetry.captureActive}
+              initialSelectedAlertId={investigateAlertId}
+              onClearInitialAlert={() => setInvestigateAlertId(null)}
+              onOpenLiveMonitor={() => handleSelectPage("live-monitor")}
               onRetryConnection={checkHealth}
             />
           ) : (
             <ModulePage
               pageId={activePage}
-              onBackToOverview={() => setActivePage("overview")}
+              onBackToOverview={() => handleSelectPage("overview")}
             />
           )}
-          </div>
-        </main>
+        </div>
       </div>
     </div>
   );

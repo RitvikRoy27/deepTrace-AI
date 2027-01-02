@@ -1,5 +1,5 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
-import { MonitorIcon, RefreshIcon } from "../components/Icons.jsx";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { CloseIcon, RefreshIcon } from "../components/Icons.jsx";
 import {
   fetchMonitorInterfaces,
   fetchMonitorPackets,
@@ -9,22 +9,14 @@ import {
   startMonitor,
   stopMonitor,
 } from "../services/api.js";
+import { LIVE_MONITOR_FILTERS, matchesPacketFilter } from "../utils/packetFilters.js";
 
-const STATUS_STYLE = {
-  idle: "border-slate-700/80 bg-slate-900 text-slate-400",
-  starting: "border-cyan-500/40 bg-cyan-500/15 text-cyan-300",
-  initializing: "border-cyan-500/40 bg-cyan-500/15 text-cyan-300",
-  capturing: "border-teal-500/40 bg-teal-500/15 text-teal-300",
-  running: "border-teal-500/40 bg-teal-500/15 text-teal-300",
-  stopping: "border-amber-500/40 bg-amber-500/15 text-amber-300",
-  draining: "border-amber-500/40 bg-amber-500/15 text-amber-300",
-  stopped: "border-slate-700/80 bg-slate-900 text-slate-300",
-  error: "border-rose-500/40 bg-rose-500/15 text-rose-300",
-};
-
-const PROTO_BADGE = {
-  TCP: "border-cyan-500/30 bg-cyan-500/10 text-cyan-300",
-  UDP: "border-teal-500/30 bg-teal-500/10 text-teal-300",
+const DNS_RCODE_LABELS = {
+  0: "NOERROR",
+  1: "FORMERR",
+  2: "SERVFAIL",
+  3: "NXDOMAIN",
+  5: "REFUSED",
 };
 
 function formatBytes(bytes) {
@@ -41,25 +33,93 @@ function formatPacketTime(tsSec, tsUsec) {
   return `${d.toLocaleTimeString([], { hour12: false })}.${ms}`;
 }
 
-function StatusPill({ label, value }) {
-  const normalized = (value || "idle").toLowerCase();
-  const cls = STATUS_STYLE[normalized] ?? STATUS_STYLE.idle;
-  const isLive = normalized === "capturing" || normalized === "running";
+function buildPacketInfo(pkt) {
+  if (pkt.protocol === "ARP") {
+    const op = (pkt.arp_op || "").toLowerCase();
+    if (op === "request") {
+      return `Who has ${pkt.target_ip || "?"}? Tell ${pkt.sender_ip || pkt.sender_mac || "?"}`;
+    }
+    if (op === "reply") {
+      return `${pkt.sender_ip || "?"} is at ${pkt.sender_mac || "?"}`;
+    }
+    return `ARP ${pkt.arp_op || ""}`.trim();
+  }
 
+  if (pkt.protocol === "ICMP" || pkt.protocol === "ICMPv6") {
+    const t = pkt.icmp_type;
+    const c = pkt.icmp_code;
+    const isEchoReq = (pkt.protocol === "ICMP" && t === 8) || (pkt.protocol === "ICMPv6" && t === 128);
+    const isEchoRep = (pkt.protocol === "ICMP" && t === 0) || (pkt.protocol === "ICMPv6" && t === 129);
+    const label = isEchoReq
+      ? "Echo (ping) request"
+      : isEchoRep
+        ? "Echo (ping) reply"
+        : `Type ${t}, Code ${c}`;
+    return pkt.icmp_id != null ? `${label} id=${pkt.icmp_id}, seq=${pkt.icmp_seq}` : label;
+  }
+
+  const parts = [];
+  if (pkt.src_port || pkt.dst_port) {
+    parts.push(`${pkt.src_port} → ${pkt.dst_port}`);
+  }
+  if (pkt.tcp_flags && pkt.tcp_flags !== "none") {
+    parts.push(`[${pkt.tcp_flags}]`);
+  }
+  if (pkt.dns_qr != null) {
+    const role = pkt.dns_qr === 1 ? "DNS Response" : "DNS Query";
+    const rc =
+      pkt.dns_qr === 1 && pkt.dns_rcode != null
+        ? ` ${DNS_RCODE_LABELS[pkt.dns_rcode] || `RCODE=${pkt.dns_rcode}`}`
+        : "";
+    parts.push(`${role}${rc}${pkt.sni ? ` ${pkt.sni}` : ""}`);
+  } else {
+    if (pkt.app && pkt.app !== "Unknown") parts.push(`App: ${pkt.app}`);
+    if (pkt.sni) parts.push(`SNI: ${pkt.sni}`);
+  }
+  if (pkt.action === "DROP") parts.push("[DROPPED]");
+  if (pkt.unsupported && pkt.ether_type_name) parts.push(`EtherType: ${pkt.ether_type_name}`);
+
+  return parts.join(" ") || `Len=${pkt.payload_len ?? pkt.size}`;
+}
+
+function getRowColorClass(pkt, isSelected) {
+  if (isSelected) {
+    return "bg-[#304671]/65 text-dark-on-surface";
+  }
+  if (pkt.action === "DROP" || String(pkt.tcp_flags || "").includes("RST")) {
+    return "bg-[#93000A]/20 hover:bg-[#93000A]/30";
+  }
+  if (pkt.protocol === "ARP") {
+    return "bg-[#2C2412]/45 hover:bg-[#3A2F16]/60";
+  }
+  if (pkt.protocol === "ICMP" || pkt.protocol === "ICMPv6") {
+    return "bg-[#3D2A05]/25 hover:bg-[#3D2A05]/40";
+  }
+  if (String(pkt.protocol).startsWith("IPv6")) {
+    return "bg-[#304671]/20 hover:bg-[#304671]/35";
+  }
+  if (pkt.protocol === "UDP") {
+    return "bg-[#0D3B29]/22 hover:bg-[#0D3B29]/36";
+  }
+  if (pkt.protocol === "TCP") {
+    return "bg-[#191B23]/95 hover:bg-[#272A31]";
+  }
+  return "bg-[#191B23]/95 hover:bg-[#272A31]";
+}
+
+function DetailSection({ title, defaultOpen = true, children }) {
   return (
-    <div className={`inline-flex items-center gap-2 rounded-full border px-3 py-1 text-xs font-medium ${cls}`}>
-      <span
-        className={`h-2 w-2 rounded-full ${
-          isLive
-            ? "animate-pulse bg-teal-400"
-            : normalized === "error"
-              ? "bg-rose-400"
-              : "bg-slate-400"
-        }`}
-      />
-      <span className="text-slate-400">{label}:</span>
-      <span className="uppercase tracking-wider">{normalized}</span>
-    </div>
+    <details
+      open={defaultOpen}
+      className="rounded border border-dark-outline-variant/50 bg-dark-surface-container-lowest/90"
+    >
+      <summary className="cursor-pointer select-none px-3 py-2 font-label text-[12px] font-medium text-dark-primary hover:bg-dark-surface-container-high/60">
+        {title}
+      </summary>
+      <div className="border-t border-dark-outline-variant/40 px-3 py-2.5 font-mono text-[12px] text-dark-on-surface-variant">
+        {children}
+      </div>
+    </details>
   );
 }
 
@@ -73,11 +133,31 @@ export default function LiveMonitorPage() {
   const [packets, setPackets] = useState([]);
   const [streamConnected, setStreamConnected] = useState(false);
 
+  const [viewPaused, setViewPaused] = useState(false);
+  const [selectedPacket, setSelectedPacket] = useState(null);
+  const [detailsOpen, setDetailsOpen] = useState(false);
+
   const [actionLoading, setActionLoading] = useState(false);
   const [errorMessage, setErrorMessage] = useState("");
 
   const [protocolFilter, setProtocolFilter] = useState("ALL");
   const [searchQuery, setSearchQuery] = useState("");
+  const packetFetchSeqRef = useRef(0);
+
+  const loadFilteredPackets = useCallback(async (filterId) => {
+    const reqSeq = ++packetFetchSeqRef.current;
+    try {
+      const packetData = await fetchMonitorPackets({
+        limit: 250,
+        protocol: filterId,
+      });
+      if (reqSeq === packetFetchSeqRef.current) {
+        setPackets(packetData?.packets || []);
+      }
+    } catch {
+      // Preserve existing packets and rely on SSE / status error handling
+    }
+  }, []);
 
   const loadInterfaces = useCallback(async () => {
     setLoadingInterfaces(true);
@@ -104,7 +184,7 @@ export default function LiveMonitorPage() {
       const [statusData, statsData, packetData] = await Promise.all([
         fetchMonitorStatus(),
         fetchMonitorStats(),
-        fetchMonitorPackets({ limit: 150 }),
+        fetchMonitorPackets({ limit: 250 }),
       ]);
       setMonitorStatus(statusData);
       setStats(statsData);
@@ -125,44 +205,41 @@ export default function LiveMonitorPage() {
   }, [loadInterfaces, loadInitialState]);
 
   useEffect(() => {
-    const source = new EventSource(`${MONITOR_STREAM_ENDPOINT}?limit=150`);
-
-    source.onopen = () => {
-      setStreamConnected(true);
-    };
-
+    const streamParams = new URLSearchParams({ limit: "250" });
+    if (protocolFilter && protocolFilter !== "ALL") {
+      streamParams.set("protocol", protocolFilter);
+    }
+    const source = new EventSource(`${MONITOR_STREAM_ENDPOINT}?${streamParams.toString()}`);
+    source.onopen = () => setStreamConnected(true);
     source.addEventListener("snapshot", (event) => {
       try {
         const payload = JSON.parse(event.data);
         if (payload.status) setMonitorStatus(payload.status);
         if (payload.stats) setStats(payload.stats);
-        if (Array.isArray(payload.packets)) setPackets(payload.packets);
+        if (!viewPaused && Array.isArray(payload.packets)) {
+          setPackets(payload.packets);
+        }
         setStreamConnected(true);
       } catch {
-        // Ignore malformed SSE event payload
+        // Ignore malformed SSE payload
       }
     });
-
-    source.onerror = () => {
-      setStreamConnected(false);
-    };
-
-    return () => {
-      source.close();
-    };
-  }, []);
+    source.onerror = () => setStreamConnected(false);
+    return () => source.close();
+  }, [protocolFilter, viewPaused]);
 
   const handleStart = async () => {
     if (!selectedInterface) return;
     setActionLoading(true);
     setErrorMessage("");
+    setSelectedPacket(null);
+    setDetailsOpen(false);
+    setViewPaused(false);
     try {
       const result = await startMonitor(selectedInterface);
       if (result?.status) setMonitorStatus(result.status);
     } catch (err) {
-      setErrorMessage(
-        err instanceof Error ? err.message : "Failed to start capture."
-      );
+      setErrorMessage(err instanceof Error ? err.message : "Failed to start capture.");
     } finally {
       setActionLoading(false);
     }
@@ -176,339 +253,411 @@ export default function LiveMonitorPage() {
       if (result?.status) setMonitorStatus(result.status);
       if (result?.stats) setStats(result.stats);
     } catch (err) {
-      setErrorMessage(
-        err instanceof Error ? err.message : "Failed to stop capture."
-      );
+      setErrorMessage(err instanceof Error ? err.message : "Failed to stop capture.");
     } finally {
       setActionLoading(false);
     }
   };
 
-  const captureStatus = monitorStatus?.capture_status || "idle";
-  const processingStatus = monitorStatus?.processing_status || "idle";
-  const isActive = Boolean(monitorStatus?.is_active);
-  const hasTelemetry =
-    stats !== null &&
-    (isActive ||
-      captureStatus === "stopped" ||
-      stats.total_packets > 0 ||
-      packets.length > 0);
+  const handleResumeLive = async () => {
+    setViewPaused(false);
+    await loadFilteredPackets(protocolFilter);
+  };
 
-  const filteredPackets = useMemo(() => {
-    const query = searchQuery.trim().toLowerCase();
-    return packets.filter((pkt) => {
-      if (protocolFilter !== "ALL") {
-        if (protocolFilter === "OTHER") {
-          if (pkt.protocol === "TCP" || pkt.protocol === "UDP") return false;
-        } else if (pkt.protocol !== protocolFilter) {
-          return false;
-        }
-      }
-      if (!query) return true;
-      return (
-        pkt.src_ip.toLowerCase().includes(query) ||
-        pkt.dst_ip.toLowerCase().includes(query) ||
-        String(pkt.src_port).includes(query) ||
-        String(pkt.dst_port).includes(query) ||
-        pkt.protocol.toLowerCase().includes(query) ||
-        (pkt.app || "").toLowerCase().includes(query) ||
-        (pkt.sni || "").toLowerCase().includes(query)
-      );
-    });
-  }, [packets, protocolFilter, searchQuery]);
+  const handleSelectFilter = (nextFilter) => {
+    setProtocolFilter(nextFilter);
+    if (!viewPaused) {
+      loadFilteredPackets(nextFilter);
+    }
+  };
+
+  const captureStatus = monitorStatus?.capture_status || "idle";
+  const isActive = Boolean(monitorStatus?.is_active);
+
+  const filteredPackets = useMemo(
+    () =>
+      packets.filter((pkt) =>
+        matchesPacketFilter(pkt, protocolFilter, searchQuery)
+      ),
+    [packets, protocolFilter, searchQuery]
+  );
 
   const activeError = errorMessage || monitorStatus?.last_error || "";
 
   return (
-    <div className="space-y-6">
-      <section className="rounded-xl border border-slate-800/90 bg-[#0b111a] p-5">
-        <div className="flex flex-col gap-4 lg:flex-row lg:items-center lg:justify-between">
-          <div className="flex items-start gap-3.5">
-            <div className="flex h-11 w-11 shrink-0 items-center justify-center rounded-xl border border-cyan-500/30 bg-cyan-500/10 text-cyan-400">
-              <MonitorIcon className="h-5 w-5" />
-            </div>
-            <div>
-              <h2 className="text-lg font-semibold text-slate-100">
-                Live Network Monitor
-              </h2>
-              <p className="mt-0.5 text-xs text-slate-400">
-                Windows Npcap (<code className="text-cyan-300">dumpcap.exe</code>) → WSL2 C++ DPI Engine real-time telemetry
-              </p>
-              <div className="mt-3 flex flex-wrap items-center gap-2">
-                <StatusPill label="Capture" value={captureStatus} />
-                <StatusPill label="DPI Engine" value={processingStatus} />
-                <span className="rounded-full border border-slate-800 bg-[#070b12] px-2.5 py-1 text-[11px] text-slate-400">
-                  Stream: {streamConnected ? "Live SSE" : "Reconnecting"}
-                </span>
-              </div>
-            </div>
+    <main className="flex min-h-0 flex-1 flex-col gap-3 p-4 sm:px-6 sm:py-4">
+      {/* A. Compact Horizontal Capture & Filter Toolbar */}
+      <section
+        aria-label="Capture Toolbar"
+        className="dt-surface-card flex flex-col gap-2.5 rounded-md border border-dark-outline-variant/60 px-3.5 py-2.5"
+      >
+        <div className="flex flex-wrap items-center justify-between gap-2.5">
+          <div className="flex flex-wrap items-center gap-2">
+            <label htmlFor="iface-select" className="sr-only">
+              Network interface
+            </label>
+            <select
+              id="iface-select"
+              value={selectedInterface}
+              onChange={(e) => setSelectedInterface(e.target.value)}
+              disabled={isActive || loadingInterfaces || interfaces.length === 0}
+              className="rounded border border-dark-outline-variant/70 bg-dark-surface-container-lowest px-2.5 py-1.5 font-mono text-[12px] text-dark-on-surface focus:border-dark-primary focus:outline-none disabled:opacity-60 sm:w-56"
+            >
+              {interfaces.length === 0 ? (
+                <option value="">
+                  {loadingInterfaces ? "Loading interfaces..." : "No interfaces"}
+                </option>
+              ) : (
+                interfaces.map((iface) => (
+                  <option key={iface.index} value={iface.index}>
+                    [{iface.index}] {iface.name}
+                  </option>
+                ))
+              )}
+            </select>
+
+            <button
+              type="button"
+              onClick={loadInterfaces}
+              disabled={isActive || loadingInterfaces}
+              aria-label="Refresh interfaces"
+              title="Refresh capture interfaces"
+              className="inline-flex h-8 w-8 items-center justify-center rounded border border-dark-outline-variant/60 bg-dark-surface-container-lowest text-dark-on-surface-variant hover:bg-dark-surface-container-high hover:text-dark-on-surface disabled:opacity-50"
+            >
+              <RefreshIcon className={`h-3.5 w-3.5 ${loadingInterfaces ? "animate-spin text-dark-primary" : ""}`} />
+            </button>
+
+            <button
+              type="button"
+              onClick={handleStart}
+              disabled={isActive || actionLoading || !selectedInterface}
+              className="rounded bg-dark-primary-container px-3 py-1.5 font-label text-[12px] font-medium text-dark-on-primary-container hover:bg-dark-primary hover:text-dark-on-primary disabled:pointer-events-none disabled:opacity-40"
+            >
+              {actionLoading && !isActive ? "Starting..." : "Start Capture"}
+            </button>
+
+            <button
+              type="button"
+              onClick={handleStop}
+              disabled={!isActive || actionLoading}
+              className="rounded border border-dark-error/30 bg-dark-error-container px-3 py-1.5 font-label text-[12px] font-medium text-dark-on-error-container hover:bg-dark-error hover:text-dark-on-error disabled:pointer-events-none disabled:opacity-40"
+            >
+              {actionLoading && isActive ? "Stopping..." : "Stop Capture"}
+            </button>
+
+            <span
+              role="status"
+              className={`inline-flex items-center gap-1.5 rounded-full px-2.5 py-1 font-label text-[11px] font-medium ${
+                isActive
+                  ? "bg-success-container text-on-success-container"
+                  : "bg-dark-surface-container-high text-dark-on-surface-variant"
+              }`}
+            >
+              <span
+                className={`h-1.5 w-1.5 rounded-full ${isActive ? "animate-pulse bg-success" : "bg-dark-outline"}`}
+              />
+              <span className="capitalize">{captureStatus}</span>
+            </span>
+
+            <span className="font-mono text-[12px] text-dark-on-surface-variant tabular-nums">
+              {stats
+                ? `${stats.total_packets.toLocaleString()} packets · ${formatBytes(stats.total_bytes)}`
+                : "0 packets · 0 B"}
+            </span>
           </div>
 
-          <div className="flex flex-col gap-2.5 sm:flex-row sm:items-center">
-            <div className="flex items-center gap-2">
-              <select
-                aria-label="Network interface"
-                value={selectedInterface}
-                onChange={(e) => setSelectedInterface(e.target.value)}
-                disabled={isActive || loadingInterfaces || interfaces.length === 0}
-                className="w-full rounded-lg border border-slate-700/80 bg-[#070b12] px-3 py-2 text-xs text-slate-200 focus:border-cyan-500/60 focus:outline-none disabled:opacity-60 sm:w-64"
-              >
-                {interfaces.length === 0 ? (
-                  <option value="">
-                    {loadingInterfaces ? "Loading interfaces..." : "No interfaces available"}
-                  </option>
-                ) : (
-                  interfaces.map((iface) => (
-                    <option key={iface.index} value={iface.index}>
-                      [{iface.index}] {iface.name}
-                    </option>
-                  ))
-                )}
-              </select>
+          <div className="flex flex-wrap items-center gap-2">
+            <input
+              type="search"
+              value={searchQuery}
+              onChange={(e) => setSearchQuery(e.target.value)}
+              placeholder="Display filter: IP, port, app, SNI..."
+              aria-label="Filter packets"
+              className="w-56 rounded border border-dark-outline-variant/70 bg-dark-surface-container-lowest px-2.5 py-1.5 font-mono text-[12px] text-dark-on-surface placeholder:text-dark-outline focus:border-dark-primary focus:outline-none"
+            />
 
-              <button
-                type="button"
-                onClick={loadInterfaces}
-                disabled={isActive || loadingInterfaces}
-                title="Refresh interfaces"
-                className="rounded-lg border border-slate-700/80 bg-slate-900 p-2 text-slate-300 hover:border-cyan-500/40 hover:text-cyan-300 disabled:opacity-50"
-              >
-                <RefreshIcon
-                  className={`h-4 w-4 ${loadingInterfaces ? "animate-spin text-cyan-400" : ""}`}
-                />
-              </button>
+            <div
+              className="flex flex-wrap items-center gap-0.5 rounded border border-dark-outline-variant/50 bg-dark-surface-container-lowest p-0.5"
+              role="group"
+              aria-label="Protocol filter"
+            >
+              {LIVE_MONITOR_FILTERS.map((p) => {
+                const isSelected = protocolFilter === p.id;
+                return (
+                  <button
+                    key={p.id}
+                    type="button"
+                    aria-pressed={isSelected}
+                    onClick={() => handleSelectFilter(p.id)}
+                    className={`rounded px-2 py-1 font-label text-[11px] font-medium transition-colors ${
+                      isSelected
+                        ? "bg-dark-primary-container text-dark-on-primary-container ring-1 ring-dark-primary/50"
+                        : "text-dark-on-surface-variant hover:bg-dark-surface-container-high/50 hover:text-dark-on-surface"
+                    }`}
+                  >
+                    {p.label}
+                  </button>
+                );
+              })}
             </div>
 
-            <div className="flex items-center gap-2">
-              <button
-                type="button"
-                onClick={handleStart}
-                disabled={isActive || actionLoading || !selectedInterface}
-                className="inline-flex flex-1 items-center justify-center rounded-lg border border-teal-500/40 bg-teal-500/15 px-4 py-2 text-xs font-semibold text-teal-300 transition-colors hover:bg-teal-500/25 disabled:cursor-not-allowed disabled:opacity-45 sm:flex-initial"
-              >
-                {actionLoading && !isActive ? "Starting..." : "Start Capture"}
-              </button>
+            <button
+              type="button"
+              onClick={viewPaused ? handleResumeLive : () => setViewPaused(true)}
+              className={`rounded border px-2.5 py-1 font-label text-[11px] font-medium ${
+                viewPaused
+                  ? "border-warning/40 bg-warning-container text-on-warning-container"
+                  : "border-dark-outline-variant/60 bg-dark-surface-container-lowest text-dark-on-surface-variant hover:text-dark-on-surface"
+              }`}
+            >
+              {viewPaused ? "Resume" : "Freeze"}
+            </button>
 
-              <button
-                type="button"
-                onClick={handleStop}
-                disabled={!isActive || actionLoading}
-                className="inline-flex flex-1 items-center justify-center rounded-lg border border-rose-500/40 bg-rose-500/15 px-4 py-2 text-xs font-semibold text-rose-300 transition-colors hover:bg-rose-500/25 disabled:cursor-not-allowed disabled:opacity-45 sm:flex-initial"
-              >
-                {actionLoading && isActive ? "Stopping..." : "Stop Capture"}
-              </button>
-            </div>
+            <span className="hidden font-mono text-[11px] text-dark-outline sm:inline">
+              {streamConnected ? "SSE Live" : "Reconnecting"}
+            </span>
           </div>
         </div>
 
         {activeError && (
           <div
-            className="mt-4 rounded-lg border border-rose-500/30 bg-rose-500/10 px-4 py-2.5 text-xs text-rose-200"
             role="alert"
+            className="rounded border border-dark-error/40 bg-dark-error-container/85 px-3 py-1.5 text-xs text-dark-on-error-container"
           >
-            <span className="font-semibold text-rose-300">Error: </span>
             {activeError}
           </div>
         )}
       </section>
 
+      {/* B. Traditional Wireshark-Inspired Packet List (Primary Full-Width Focus) */}
       <section
-        className="grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-6"
-        aria-label="Live Traffic Statistics"
+        aria-label="Packet List"
+        className="dt-surface-card flex flex-1 flex-col overflow-hidden rounded-md border border-dark-outline-variant/60"
       >
-        <div className="rounded-xl border border-slate-800/90 bg-[#0b111a] p-4">
-          <p className="text-[11px] font-medium uppercase tracking-wider text-slate-500">
-            Total Packets
-          </p>
-          <p className="mt-1.5 font-mono text-2xl font-semibold text-slate-100">
-            {hasTelemetry ? stats.total_packets.toLocaleString() : "—"}
-          </p>
-          <p className="mt-1 text-xs text-slate-500">
-            {hasTelemetry
-              ? `${formatBytes(stats.total_bytes)} (${stats.packets_per_sec} pkt/s)`
-              : "No active telemetry"}
-          </p>
-        </div>
-
-        <div className="rounded-xl border border-slate-800/90 bg-[#0b111a] p-4">
-          <p className="text-[11px] font-medium uppercase tracking-wider text-slate-500">
-            TCP Packets
-          </p>
-          <p className="mt-1.5 font-mono text-2xl font-semibold text-cyan-300">
-            {hasTelemetry ? stats.tcp_packets.toLocaleString() : "—"}
-          </p>
-          <p className="mt-1 text-xs text-slate-500">Transport layer</p>
-        </div>
-
-        <div className="rounded-xl border border-slate-800/90 bg-[#0b111a] p-4">
-          <p className="text-[11px] font-medium uppercase tracking-wider text-slate-500">
-            UDP Packets
-          </p>
-          <p className="mt-1.5 font-mono text-2xl font-semibold text-teal-300">
-            {hasTelemetry ? stats.udp_packets.toLocaleString() : "—"}
-          </p>
-          <p className="mt-1 text-xs text-slate-500">Datagram flows</p>
-        </div>
-
-        <div className="rounded-xl border border-slate-800/90 bg-[#0b111a] p-4">
-          <p className="text-[11px] font-medium uppercase tracking-wider text-slate-500">
-            Other Protocols
-          </p>
-          <p className="mt-1.5 font-mono text-2xl font-semibold text-slate-200">
-            {hasTelemetry ? stats.other_packets.toLocaleString() : "—"}
-          </p>
-          <p className="mt-1 text-xs text-slate-500">ICMP / IPv6 / ARP</p>
-        </div>
-
-        <div className="rounded-xl border border-slate-800/90 bg-[#0b111a] p-4">
-          <p className="text-[11px] font-medium uppercase tracking-wider text-slate-500">
-            Active Flows
-          </p>
-          <p className="mt-1.5 font-mono text-2xl font-semibold text-slate-100">
-            {hasTelemetry ? stats.active_connections.toLocaleString() : "—"}
-          </p>
-          <p className="mt-1 text-xs text-slate-500">5-tuple sessions</p>
-        </div>
-
-        <div className="rounded-xl border border-slate-800/90 bg-[#0b111a] p-4">
-          <p className="text-[11px] font-medium uppercase tracking-wider text-slate-500">
-            Forwarded / Dropped
-          </p>
-          <p className="mt-1.5 font-mono text-xl font-semibold text-slate-100">
-            {hasTelemetry
-              ? `${stats.forwarded_packets} / ${stats.dropped_packets}`
-              : "—"}
-          </p>
-          <p className="mt-1 text-xs text-slate-500">Policy decisions</p>
-        </div>
-      </section>
-
-      <section className="rounded-xl border border-slate-800/90 bg-[#0b111a] p-5">
-        <div className="flex flex-col gap-3 border-b border-slate-800/80 pb-4 sm:flex-row sm:items-center sm:justify-between">
-          <div>
-            <h3 className="text-sm font-semibold uppercase tracking-wider text-slate-200">
-              Live Packet Stream
-            </h3>
-            <p className="mt-0.5 text-xs text-slate-500">
-              Showing {filteredPackets.length} of {packets.length} recent buffered packets (metadata only)
-            </p>
-          </div>
-
-          <div className="flex flex-col gap-2 sm:flex-row sm:items-center">
-            <input
-              type="text"
-              value={searchQuery}
-              onChange={(e) => setSearchQuery(e.target.value)}
-              placeholder="Filter IP, port, app, or SNI..."
-              aria-label="Filter packets"
-              className="rounded-lg border border-slate-700/80 bg-[#070b12] px-3 py-1.5 text-xs text-slate-200 placeholder-slate-500 focus:border-cyan-500/60 focus:outline-none sm:w-56"
-            />
-
-            <select
-              aria-label="Protocol filter"
-              value={protocolFilter}
-              onChange={(e) => setProtocolFilter(e.target.value)}
-              className="rounded-lg border border-slate-700/80 bg-[#070b12] px-3 py-1.5 text-xs text-slate-200 focus:border-cyan-500/60 focus:outline-none"
-            >
-              <option value="ALL">All Protocols</option>
-              <option value="TCP">TCP</option>
-              <option value="UDP">UDP</option>
-              <option value="OTHER">Other (ICMP/IPv6/ARP)</option>
-            </select>
-          </div>
-        </div>
-
         {filteredPackets.length === 0 ? (
-          <div className="my-6 rounded-xl border border-dashed border-slate-800 bg-[#070b12] px-6 py-12 text-center">
-            <p className="text-sm font-semibold text-slate-200">
+          <div className="px-6 py-16 text-center">
+            <p className="text-sm font-medium text-dark-on-surface">
               {packets.length === 0
                 ? isActive
-                  ? "Waiting for live packets from adapter..."
-                  : "No network telemetry available"
-                : "No packets match your current filter"}
+                  ? "Listening for live packets..."
+                  : "No packets captured"
+                : "No packets match the display filter"}
             </p>
-            <p className="mt-1.5 text-xs text-slate-500">
+            <p className="mt-1 text-xs text-dark-on-surface-variant">
               {packets.length === 0
-                ? "Select a Windows network interface and click Start Capture to stream live packet metadata."
-                : "Clear or adjust the search query or protocol filter."}
+                ? "Select an interface and click Start Capture to begin packet inspection."
+                : "Adjust or clear the filter bar above."}
             </p>
           </div>
         ) : (
-          <div className="mt-4 overflow-x-auto">
-            <table className="w-full border-collapse text-left text-xs">
-              <thead>
-                <tr className="border-b border-slate-800/80 text-[11px] uppercase tracking-wider text-slate-400">
-                  <th className="py-2.5 pr-3 font-medium">Time</th>
-                  <th className="py-2.5 pr-3 font-medium">Source IP</th>
-                  <th className="py-2.5 pr-3 font-medium">Src Port</th>
-                  <th className="py-2.5 pr-3 font-medium">Destination IP</th>
-                  <th className="py-2.5 pr-3 font-medium">Dst Port</th>
-                  <th className="py-2.5 pr-3 font-medium">Proto</th>
-                  <th className="py-2.5 pr-3 font-medium">Size</th>
-                  <th className="py-2.5 pr-3 font-medium">App / SNI</th>
-                  <th className="py-2.5 font-medium">Action</th>
+          <div className={detailsOpen && selectedPacket ? "max-h-[46vh] overflow-auto" : "max-h-[70vh] overflow-auto"}>
+            <table className="w-full border-collapse text-left">
+              <thead className="sticky top-0 z-10 bg-dark-surface-container">
+                <tr className="border-b border-dark-outline-variant/60">
+                  <th scope="col" className="px-3 py-2 font-label text-[11px] font-medium text-dark-on-surface-variant">
+                    No.
+                  </th>
+                  <th scope="col" className="px-3 py-2 font-label text-[11px] font-medium text-dark-on-surface-variant">
+                    Time
+                  </th>
+                  <th scope="col" className="px-3 py-2 font-label text-[11px] font-medium text-dark-on-surface-variant">
+                    Source
+                  </th>
+                  <th scope="col" className="px-3 py-2 font-label text-[11px] font-medium text-dark-on-surface-variant">
+                    Destination
+                  </th>
+                  <th scope="col" className="px-3 py-2 font-label text-[11px] font-medium text-dark-on-surface-variant">
+                    Protocol
+                  </th>
+                  <th scope="col" className="px-3 py-2 text-right font-label text-[11px] font-medium text-dark-on-surface-variant">
+                    Length
+                  </th>
+                  <th scope="col" className="px-3 py-2 font-label text-[11px] font-medium text-dark-on-surface-variant">
+                    Info
+                  </th>
                 </tr>
               </thead>
-              <tbody className="divide-y divide-slate-800/50 font-mono">
-                {filteredPackets.map((pkt) => (
-                  <tr
-                    key={`${pkt.id}-${pkt.ts_sec}-${pkt.ts_usec}`}
-                    className="hover:bg-slate-900/50"
-                  >
-                    <td className="whitespace-nowrap py-2 pr-3 text-slate-400">
-                      {formatPacketTime(pkt.ts_sec, pkt.ts_usec)}
-                    </td>
-                    <td className="whitespace-nowrap py-2 pr-3 text-slate-200">
-                      {pkt.src_ip}
-                    </td>
-                    <td className="whitespace-nowrap py-2 pr-3 text-slate-300">
-                      {pkt.src_port || "—"}
-                    </td>
-                    <td className="whitespace-nowrap py-2 pr-3 text-slate-200">
-                      {pkt.dst_ip}
-                    </td>
-                    <td className="whitespace-nowrap py-2 pr-3 text-slate-300">
-                      {pkt.dst_port || "—"}
-                    </td>
-                    <td className="whitespace-nowrap py-2 pr-3">
-                      <span
-                        className={`inline-block rounded border px-1.5 py-0.5 text-[10px] font-semibold ${
-                          PROTO_BADGE[pkt.protocol] ||
-                          "border-slate-700 bg-slate-900 text-slate-300"
-                        }`}
+              <tbody className="divide-y divide-dark-outline-variant/30 font-mono text-[12px]">
+                {filteredPackets.map((pkt) => {
+                  const isSelected =
+                    selectedPacket &&
+                    selectedPacket.id === pkt.id &&
+                    selectedPacket.ts_sec === pkt.ts_sec &&
+                    selectedPacket.ts_usec === pkt.ts_usec;
+
+                  return (
+                    <tr
+                      key={`${pkt.id}-${pkt.ts_sec}-${pkt.ts_usec}`}
+                      aria-selected={isSelected ? "true" : "false"}
+                      onClick={() => {
+                        setSelectedPacket(pkt);
+                        setDetailsOpen(true);
+                      }}
+                      className={`cursor-pointer transition-colors duration-120 ${getRowColorClass(pkt, isSelected)}`}
+                    >
+                      <td className="whitespace-nowrap px-3 py-1.5 text-dark-outline tabular-nums">
+                        {pkt.id}
+                      </td>
+                      <td className="whitespace-nowrap px-3 py-1.5 text-dark-on-surface-variant tabular-nums">
+                        {formatPacketTime(pkt.ts_sec, pkt.ts_usec)}
+                      </td>
+                      <td className="whitespace-nowrap px-3 py-1.5 text-dark-on-surface">
+                        {pkt.src_ip}
+                      </td>
+                      <td className="whitespace-nowrap px-3 py-1.5 text-dark-on-surface">
+                        {pkt.dst_ip}
+                      </td>
+                      <td
+                        className="whitespace-nowrap px-3 py-1.5 text-dark-primary"
+                        title={
+                          pkt.ip_version === 4
+                            ? `IPv4 · ${pkt.protocol}`
+                            : pkt.ip_version === 6
+                              ? `IPv6 · ${pkt.protocol}`
+                              : pkt.protocol
+                        }
                       >
                         {pkt.protocol}
-                      </span>
-                    </td>
-                    <td className="whitespace-nowrap py-2 pr-3 text-slate-300">
-                      {pkt.size} B
-                    </td>
-                    <td className="max-w-[200px] truncate py-2 pr-3 font-sans text-slate-300">
-                      <span>{pkt.app || "Unknown"}</span>
-                      {pkt.sni ? (
-                        <span className="ml-1.5 font-mono text-[11px] text-cyan-300">
-                          ({pkt.sni})
-                        </span>
-                      ) : null}
-                    </td>
-                    <td className="whitespace-nowrap py-2">
-                      <span
-                        className={`text-[11px] font-semibold ${
-                          pkt.action === "DROP"
-                            ? "text-rose-400"
-                            : "text-teal-400"
-                        }`}
-                      >
-                        {pkt.action}
-                      </span>
-                    </td>
-                  </tr>
-                ))}
+                      </td>
+                      <td className="whitespace-nowrap px-3 py-1.5 text-right text-dark-on-surface-variant tabular-nums">
+                        {pkt.size}
+                      </td>
+                      <td className="max-w-md truncate px-3 py-1.5 text-dark-on-surface-variant">
+                        {buildPacketInfo(pkt)}
+                      </td>
+                    </tr>
+                  );
+                })}
               </tbody>
             </table>
           </div>
         )}
       </section>
-    </div>
+
+      {/* C. Collapsible Lower Packet Details Panel (Wireshark Tree Sections) */}
+      {detailsOpen && selectedPacket && (
+        <section
+          aria-label="Packet Details"
+          className="dt-surface-panel flex flex-col gap-3 rounded-md border border-dark-outline-variant/60 p-4"
+        >
+          <div className="flex items-center justify-between border-b border-dark-outline-variant/40 pb-2">
+            <div className="flex flex-wrap items-center gap-2">
+              <h2 className="font-title text-[14px] font-semibold text-dark-on-surface">
+                Packet #{selectedPacket.id} Details
+              </h2>
+              <span className="font-mono text-[12px] text-dark-outline">
+                {formatPacketTime(selectedPacket.ts_sec, selectedPacket.ts_usec)} · {selectedPacket.size} bytes on wire
+              </span>
+            </div>
+            <button
+              type="button"
+              onClick={() => setDetailsOpen(false)}
+              aria-label="Collapse packet details"
+              className="inline-flex items-center gap-1 rounded px-2 py-1 font-label text-[12px] text-dark-on-surface-variant hover:bg-dark-surface-container-high hover:text-dark-on-surface"
+            >
+              <CloseIcon className="h-3.5 w-3.5" />
+              <span>Close</span>
+            </button>
+          </div>
+
+          <div className="grid grid-cols-1 gap-2.5 md:grid-cols-2">
+            <DetailSection title={`Ethernet II (${selectedPacket.size} bytes)`} defaultOpen>
+              <div className="space-y-1">
+                <div>Frame Size: {selectedPacket.size} bytes (payload: {selectedPacket.payload_len || 0} bytes)</div>
+                {selectedPacket.ether_type && (
+                  <div>
+                    EtherType: {selectedPacket.ether_type_name || "Unknown"} ({selectedPacket.ether_type})
+                  </div>
+                )}
+                {selectedPacket.sender_mac && <div>Sender MAC: {selectedPacket.sender_mac}</div>}
+                {selectedPacket.target_mac && <div>Target MAC: {selectedPacket.target_mac}</div>}
+              </div>
+            </DetailSection>
+
+            <DetailSection
+              title={
+                selectedPacket.ip_version === 6
+                  ? `Internet Protocol Version 6 (IPv6)`
+                  : selectedPacket.ip_version === 4
+                    ? `Internet Protocol Version 4 (IPv4)`
+                    : `Network Layer (${selectedPacket.protocol})`
+              }
+              defaultOpen
+            >
+              <div className="space-y-1">
+                <div>IP Version: {selectedPacket.ip_version || "Non-IP"}</div>
+                <div>Source Address: {selectedPacket.src_ip}</div>
+                <div>Destination Address: {selectedPacket.dst_ip}</div>
+                <div>Protocol: {selectedPacket.protocol}</div>
+              </div>
+            </DetailSection>
+
+            {(selectedPacket.src_port > 0 ||
+              selectedPacket.dst_port > 0 ||
+              selectedPacket.icmp_type != null ||
+              selectedPacket.arp_op) && (
+              <DetailSection
+                title={
+                  selectedPacket.icmp_type != null
+                    ? `${selectedPacket.protocol} Header`
+                    : selectedPacket.arp_op
+                      ? `Address Resolution Protocol (${selectedPacket.arp_op})`
+                      : `Transport Protocol (${selectedPacket.protocol})`
+                }
+                defaultOpen
+              >
+                {selectedPacket.icmp_type != null ? (
+                  <div className="space-y-1">
+                    <div>Type: {selectedPacket.icmp_type} · Code: {selectedPacket.icmp_code}</div>
+                    {selectedPacket.icmp_id != null && (
+                      <div>Identifier: {selectedPacket.icmp_id} · Sequence: {selectedPacket.icmp_seq}</div>
+                    )}
+                  </div>
+                ) : selectedPacket.arp_op ? (
+                  <div className="space-y-1">
+                    <div>Operation: {selectedPacket.arp_op.toUpperCase()} (opcode {selectedPacket.arp_opcode})</div>
+                    <div>Sender IP: {selectedPacket.sender_ip || "—"}</div>
+                    <div>Target IP: {selectedPacket.target_ip || "—"}</div>
+                  </div>
+                ) : (
+                  <div className="space-y-1">
+                    <div>Source Port: {selectedPacket.src_port}</div>
+                    <div>Destination Port: {selectedPacket.dst_port}</div>
+                    {selectedPacket.tcp_flags && <div>TCP Flags: {selectedPacket.tcp_flags}</div>}
+                    <div>Payload Length: {selectedPacket.payload_len || 0} bytes · Action: {selectedPacket.action}</div>
+                  </div>
+                )}
+              </DetailSection>
+            )}
+
+            {selectedPacket.dns_qr != null && (
+              <DetailSection title="Domain Name System (DNS)" defaultOpen>
+                <div className="space-y-1">
+                  <div>Message Type: {selectedPacket.dns_qr === 1 ? "Response (QR=1)" : "Query (QR=0)"}</div>
+                  {selectedPacket.dns_rcode != null && (
+                    <div>
+                      Response Code: {DNS_RCODE_LABELS[selectedPacket.dns_rcode] || selectedPacket.dns_rcode} ({selectedPacket.dns_rcode})
+                    </div>
+                  )}
+                  {selectedPacket.dns_qtype != null && <div>Query Type (QTYPE): {selectedPacket.dns_qtype}</div>}
+                  {selectedPacket.sni && <div>Queried Name: {selectedPacket.sni}</div>}
+                </div>
+              </DetailSection>
+            )}
+
+            <DetailSection title="Application Classification" defaultOpen>
+              <div className="space-y-1">
+                <div>Detected Application: {selectedPacket.app || "Unknown"}</div>
+                <div>Inspection Source: {selectedPacket.inspection_source || "NONE"}</div>
+                {selectedPacket.sni && <div>Extracted Hostname / SNI: {selectedPacket.sni}</div>}
+                <div className="font-sans text-[11px] text-dark-outline">
+                  Note: Encrypted TLS/HTTPS payloads are not decrypted; classification uses handshake SNI, HTTP Host, DNS, or port metadata.
+                </div>
+              </div>
+            </DetailSection>
+          </div>
+        </section>
+      )}
+    </main>
   );
 }

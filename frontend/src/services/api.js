@@ -1,9 +1,27 @@
 const API_BASE_URL =
-  import.meta.env.VITE_API_BASE_URL?.replace(/\/+$/, "") ||
+  import.meta.env?.VITE_API_BASE_URL?.replace(/\/+$/, "") ||
   "http://127.0.0.1:8000";
 
 export const HEALTH_ENDPOINT = `${API_BASE_URL}/api/health`;
 export const MONITOR_STREAM_ENDPOINT = `${API_BASE_URL}/api/monitor/stream`;
+
+export class BackendConnectionError extends Error {
+  constructor(message, { isTimeout = false } = {}) {
+    super(message);
+    this.name = "BackendConnectionError";
+    this.isTimeout = Boolean(isTimeout);
+  }
+}
+
+export function isBackendConnectionError(error) {
+  if (!error) return false;
+  if (error.name === "BackendConnectionError") return true;
+  const msg = String(error.message || "").toLowerCase();
+  return (
+    msg.includes("unable to reach backend") ||
+    msg.includes("request timed out")
+  );
+}
 
 async function requestJson(url, options = {}, timeoutMs = 6000) {
   const controller = new AbortController();
@@ -29,10 +47,12 @@ async function requestJson(url, options = {}, timeoutMs = 6000) {
     return data;
   } catch (error) {
     if (error.name === "AbortError") {
-      throw new Error(`Request timed out (${url}).`);
+      throw new BackendConnectionError(`Request timed out (${url}).`, {
+        isTimeout: true,
+      });
     }
     if (error instanceof TypeError) {
-      throw new Error(`Unable to reach backend at ${API_BASE_URL}`);
+      throw new BackendConnectionError(`Unable to reach backend at ${API_BASE_URL}.`);
     }
     throw error;
   } finally {
@@ -66,9 +86,10 @@ export async function fetchMonitorStats() {
   });
 }
 
-export async function fetchMonitorPackets({ limit = 150, protocol, search } = {}) {
+export async function fetchMonitorPackets({ limit = 150, protocol, ipVersion, search } = {}) {
   const params = new URLSearchParams({ limit: String(limit) });
   if (protocol && protocol !== "ALL") params.set("protocol", protocol);
+  if (ipVersion === 4 || ipVersion === 6) params.set("ip_version", String(ipVersion));
   if (search && search.trim()) params.set("search", search.trim());
   return requestJson(`${API_BASE_URL}/api/monitor/packets?${params.toString()}`, {
     method: "GET",
@@ -254,6 +275,16 @@ export async function downloadThreatAlertExport(alertId, format = "json") {
     link.remove();
     setTimeout(() => URL.revokeObjectURL(objectUrl), 1500);
     return filename;
+  } catch (error) {
+    if (error.name === "AbortError") {
+      throw new BackendConnectionError(`Export request timed out (${url}).`, {
+        isTimeout: true,
+      });
+    }
+    if (error instanceof TypeError) {
+      throw new BackendConnectionError(`Unable to reach backend at ${API_BASE_URL}.`);
+    }
+    throw error;
   } finally {
     clearTimeout(timerId);
   }
