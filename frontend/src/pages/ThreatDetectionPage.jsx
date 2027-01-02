@@ -1,4 +1,5 @@
 import { Fragment, useCallback, useEffect, useState } from "react";
+import AlertInvestigationView from "../components/AlertInvestigationView.jsx";
 import { MonitorIcon, RefreshIcon, ThreatIcon } from "../components/Icons.jsx";
 import {
   fetchThreatAlerts,
@@ -43,6 +44,14 @@ const SEVERITY_BADGE = {
 const ALERT_STATE_BADGE = {
   active: "border-rose-500/40 bg-rose-500/10 text-rose-300",
   resolved: "border-teal-500/35 bg-teal-500/10 text-teal-300",
+};
+
+const DISPOSITION_BADGE = {
+  Unreviewed: "border-slate-700/80 bg-slate-900 text-slate-400",
+  "Under Investigation": "border-cyan-500/40 bg-cyan-500/15 text-cyan-300",
+  "Benign Activity": "border-teal-500/40 bg-teal-500/15 text-teal-300",
+  "Suspicious Activity": "border-amber-500/45 bg-amber-500/15 text-amber-300",
+  Escalated: "border-rose-500/50 bg-rose-500/20 text-rose-200",
 };
 
 function formatIsoTime(iso) {
@@ -195,6 +204,7 @@ export default function ThreatDetectionPage({
   const [searchInput, setSearchInput] = useState("");
   const [debouncedSearch, setDebouncedSearch] = useState("");
   const [expandedIds, setExpandedIds] = useState(() => new Set());
+  const [selectedAlertId, setSelectedAlertId] = useState(null);
 
   useEffect(() => {
     const timer = setTimeout(() => {
@@ -295,6 +305,19 @@ export default function ThreatDetectionPage({
     Boolean(searchInput.trim());
 
   const thresholds = rulesData?.thresholds || summary?.thresholds;
+
+  if (selectedAlertId) {
+    return (
+      <AlertInvestigationView
+        alertId={selectedAlertId}
+        onBack={() => {
+          setSelectedAlertId(null);
+          loadThreatData({ silent: true });
+        }}
+        onWorkspaceUpdated={() => loadThreatData({ silent: true })}
+      />
+    );
+  }
 
   return (
     <div className="space-y-6">
@@ -676,8 +699,25 @@ export default function ThreatDetectionPage({
                                   </div>
                                 </td>
                                 <td className="px-4 py-3">
-                                  <div className="font-mono text-[11px] font-semibold text-cyan-300">
-                                    {alert.category} · {alert.id}
+                                  <div className="flex flex-wrap items-center gap-2">
+                                    <span className="font-mono text-[11px] font-semibold text-cyan-300">
+                                      {alert.category} · {alert.id}
+                                    </span>
+                                    {alert.disposition && alert.disposition !== "Unreviewed" && (
+                                      <span
+                                        className={`rounded border px-1.5 py-0.5 text-[10px] font-medium ${
+                                          DISPOSITION_BADGE[alert.disposition] ??
+                                          DISPOSITION_BADGE.Unreviewed
+                                        }`}
+                                      >
+                                        {alert.disposition}
+                                      </span>
+                                    )}
+                                    {(alert.note_count || 0) > 0 && (
+                                      <span className="rounded border border-slate-700/80 bg-slate-900 px-1.5 py-0.5 font-mono text-[10px] text-slate-300">
+                                        {alert.note_count} note{alert.note_count === 1 ? "" : "s"}
+                                      </span>
+                                    )}
                                   </div>
                                   <div className="mt-0.5 font-medium text-slate-200">
                                     {alert.title}
@@ -712,13 +752,22 @@ export default function ThreatDetectionPage({
                                   </div>
                                 </td>
                                 <td className="whitespace-nowrap px-4 py-3 text-right">
-                                  <button
-                                    type="button"
-                                    onClick={() => toggleExpand(alert.id)}
-                                    className="rounded-lg border border-slate-700/80 bg-slate-900 px-2.5 py-1 text-[11px] text-slate-200 hover:border-cyan-500/40 hover:text-cyan-300"
-                                  >
-                                    {isExpanded ? "Hide" : "Inspect"}
-                                  </button>
+                                  <div className="inline-flex items-center gap-1.5">
+                                    <button
+                                      type="button"
+                                      onClick={() => setSelectedAlertId(alert.id)}
+                                      className="rounded-lg border border-cyan-500/40 bg-cyan-500/15 px-2.5 py-1 text-[11px] font-medium text-cyan-200 hover:bg-cyan-500/25"
+                                    >
+                                      Investigate
+                                    </button>
+                                    <button
+                                      type="button"
+                                      onClick={() => toggleExpand(alert.id)}
+                                      className="rounded-lg border border-slate-700/80 bg-slate-900 px-2.5 py-1 text-[11px] text-slate-200 hover:border-cyan-500/40 hover:text-cyan-300"
+                                    >
+                                      {isExpanded ? "Hide" : "Quick View"}
+                                    </button>
+                                  </div>
                                 </td>
                               </tr>
                               {isExpanded && (

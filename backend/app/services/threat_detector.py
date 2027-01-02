@@ -25,6 +25,8 @@ _STANDARD_UDP_PORTS = frozenset(
 )
 _DNS_FAILURE_RCODES = frozenset({2, 3})  # 2=SERVFAIL, 3=NXDOMAIN
 _PER_SOURCE_EVENT_CAP = 512
+_MAX_ALERT_HISTORY_EVENTS = 24
+_UPDATE_MILESTONE_HITS = frozenset({2, 5, 10, 25, 50, 100, 250, 500, 1000})
 
 
 @dataclass(frozen=True)
@@ -226,7 +228,23 @@ class ThreatDetector:
         timeout = max(1.0, self._cfg.resolve_timeout_seconds)
         for alert in self._alerts.values():
             if alert["status"] == "active" and (now_ts - alert["last_seen_ts"]) > timeout:
+                resolved_ts = alert["last_seen_ts"] + timeout
+                resolved_iso = _iso_from_ts(resolved_ts)
                 alert["status"] = "resolved"
+                alert["resolved_at"] = resolved_iso
+                alert["resolved_at_ts"] = resolved_ts
+                self._append_alert_history(
+                    alert,
+                    event_type="alert_resolved",
+                    ts=resolved_ts,
+                    ts_iso=resolved_iso,
+                    summary=(
+                        f"Alert transitioned to RESOLVED after {int(timeout)}s "
+                        f"without matching activity."
+                    ),
+                    severity=alert["severity"],
+                    hit_count=alert["hit_count"],
+                )
 
     def observe_packet(self, pkt: Dict[str, Any]) -> None:
         """Analyze one parsed packet event passively and update sliding windows/alerts."""
@@ -882,6 +900,34 @@ class ThreatDetector:
                 return
         self._alerts.popitem(last=False)
 
+    @staticmethod
+    def _append_alert_history(
+        alert: Dict[str, Any],
+        *,
+        event_type: str,
+        ts: float,
+        ts_iso: str,
+        summary: str,
+        severity: str,
+        hit_count: int,
+    ) -> None:
+        history: List[Dict[str, Any]] = alert.setdefault("history", [])
+        entry = {
+            "event_type": event_type,
+            "timestamp": ts_iso,
+            "ts": ts,
+            "severity": severity,
+            "hit_count": hit_count,
+            "summary": summary,
+        }
+        if len(history) < _MAX_ALERT_HISTORY_EVENTS:
+            history.append(entry)
+            return
+        # Preserve first_detected milestone and evict the oldest intermediate entry
+        if len(history) > 1:
+            del history[1]
+        history.append(entry)
+
     def _upsert_alert(
         self,
         *,
@@ -902,15 +948,47 @@ class ThreatDetector:
         rounded_conf = round(confidence, 2)
 
         if existing is not None and existing["status"] == "active":
+            prev_severity = existing["severity"]
             existing["last_seen"] = ts_iso
             existing["last_seen_ts"] = max(existing["last_seen_ts"], pkt_ts)
             existing["hit_count"] += 1
-            if _SEVERITY_ORDER[severity] >= _SEVERITY_ORDER[existing["severity"]]:
+            escalated = False
+            if _SEVERITY_ORDER[severity] > _SEVERITY_ORDER[prev_severity]:
+                escalated = True
                 existing["severity"] = severity
+                existing["title"] = title
+            elif _SEVERITY_ORDER[severity] == _SEVERITY_ORDER[prev_severity]:
                 existing["title"] = title
             existing["confidence"] = max(existing["confidence"], rounded_conf)
             existing["description"] = description
             existing["evidence"] = evidence
+
+            if escalated:
+                self._append_alert_history(
+                    existing,
+                    event_type="severity_escalated",
+                    ts=pkt_ts,
+                    ts_iso=ts_iso,
+                    summary=(
+                        f"Severity escalated from {prev_severity} to {severity} "
+                        f"at hit #{existing['hit_count']}."
+                    ),
+                    severity=existing["severity"],
+                    hit_count=existing["hit_count"],
+                )
+            elif existing["hit_count"] in _UPDATE_MILESTONE_HITS:
+                self._append_alert_history(
+                    existing,
+                    event_type="alert_updated",
+                    ts=pkt_ts,
+                    ts_iso=ts_iso,
+                    summary=(
+                        f"Matching activity continued (hit #{existing['hit_count']}, "
+                        f"severity {existing['severity']})."
+                    ),
+                    severity=existing["severity"],
+                    hit_count=existing["hit_count"],
+                )
             self._alerts.move_to_end(dedup_key)
             return
 
@@ -921,7 +999,7 @@ class ThreatDetector:
             self._evict_alert_if_full()
 
         self._alert_seq += 1
-        self._alerts[dedup_key] = {
+        alert_record = {
             "id": f"THR-{self._alert_seq:04d}",
             "category": category,
             "severity": severity,
@@ -935,10 +1013,23 @@ class ThreatDetector:
             "hit_count": 1,
             "first_seen": ts_iso,
             "last_seen": ts_iso,
+            "resolved_at": None,
             "first_seen_ts": pkt_ts,
             "last_seen_ts": pkt_ts,
+            "resolved_at_ts": None,
             "evidence": evidence,
+            "history": [],
         }
+        self._append_alert_history(
+            alert_record,
+            event_type="alert_detected",
+            ts=pkt_ts,
+            ts_iso=ts_iso,
+            summary=f"Initial {severity} detection: {title}.",
+            severity=severity,
+            hit_count=1,
+        )
+        self._alerts[dedup_key] = alert_record
 
     def get_thresholds_dict(self) -> Dict[str, Any]:
         c = self._cfg
@@ -1067,7 +1158,7 @@ class ThreatDetector:
             public_alert = {
                 k: v
                 for k, v in alert.items()
-                if k not in ("first_seen_ts", "last_seen_ts")
+                if k not in ("first_seen_ts", "last_seen_ts", "resolved_at_ts", "history")
             }
             items.append(public_alert)
 
@@ -1083,6 +1174,30 @@ class ThreatDetector:
             "total_retained": total_retained,
             "alerts": ordered,
         }
+
+    def get_alert_by_id(self, alert_id: str) -> Optional[Dict[str, Any]]:
+        """Return a deep-enough safe copy of a retained alert, including recorded lifecycle history."""
+        self.resolve_stale_alerts()
+        needle = alert_id.strip().upper()
+        for alert in self._alerts.values():
+            if alert["id"] == needle:
+                return {
+                    **{
+                        k: v
+                        for k, v in alert.items()
+                        if k
+                        not in (
+                            "first_seen_ts",
+                            "last_seen_ts",
+                            "resolved_at_ts",
+                            "history",
+                            "evidence",
+                        )
+                    },
+                    "evidence": dict(alert["evidence"]),
+                    "history": [dict(h) for h in alert.get("history", [])],
+                }
+        return None
 
     def get_rules(self) -> Dict[str, Any]:
         return {

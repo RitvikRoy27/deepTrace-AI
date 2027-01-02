@@ -41,6 +41,13 @@ class Settings:
     max_threat_alerts: int = 200
     threat_resolve_timeout_seconds: float = 90.0
 
+    # Threat Investigation & Correlation limits (bounded volatile memory)
+    max_investigation_notes_per_alert: int = 50
+    max_investigation_note_length: int = 1000
+    max_investigation_flows: int = 150
+    max_investigation_records_per_type: int = 100
+    max_investigation_timeline_events: int = 250
+
     threat_port_scan_window_seconds: float = 30.0
     threat_port_scan_low_ports: int = 15
     threat_port_scan_low_unanswered_ratio: float = 0.6

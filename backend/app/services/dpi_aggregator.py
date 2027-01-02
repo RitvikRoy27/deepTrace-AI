@@ -254,9 +254,12 @@ class DpiAggregator:
             )
 
             if source == "DNS_QUERY" or (app == "DNS" and sni):
-                if discovered_domain or not sni:
+                is_dns_error_resp = (
+                    pkt.get("dns_qr") == 1 and pkt.get("dns_rcode") in (2, 3)
+                )
+                if (discovered_domain or not sni) and not is_dns_error_resp:
                     self._dns_query_count += 1
-                if sni and discovered_domain:
+                if sni and (discovered_domain or is_dns_error_resp):
                     self._dns_records.append(
                         {
                             "packet_id": pkt_id,
@@ -973,4 +976,29 @@ class DpiAggregator:
             "icmp_records": icmp_items[:limit],
             "arp_records": arp_items[:limit],
             "unsupported_records": unsup_items[:limit],
+        }
+
+    def snapshot_telemetry_for_correlation(self) -> Dict[str, Any]:
+        """Return safe shallow copies of bounded telemetry records for alert investigation."""
+        return {
+            "flows": [
+                {**f, "tcp_flags_seen": list(f["tcp_flags_seen"])}
+                for f in self._flows.values()
+            ],
+            "dns_records": [dict(r) for r in self._dns_records],
+            "host_records": [dict(r) for r in self._host_records],
+            "icmp_records": [dict(r) for r in self._icmp_records],
+            "arp_records": [dict(r) for r in self._arp_records],
+            "buffer_limits": {
+                "max_flows": self._max_flows,
+                "retained_flows": len(self._flows),
+                "max_dns_records": self._dns_records.maxlen or 0,
+                "retained_dns_records": len(self._dns_records),
+                "max_host_records": self._host_records.maxlen or 0,
+                "retained_host_records": len(self._host_records),
+                "max_icmp_records": self._icmp_records.maxlen or 0,
+                "retained_icmp_records": len(self._icmp_records),
+                "max_arp_records": self._arp_records.maxlen or 0,
+                "retained_arp_records": len(self._arp_records),
+            },
         }

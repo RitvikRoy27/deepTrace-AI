@@ -13,6 +13,7 @@ from typing import Any, Deque, Dict, List, Optional
 from app.core.config import settings
 from app.services.dpi_aggregator import DpiAggregator
 from app.services.threat_detector import ThreatDetector, ThreatThresholds
+from app.services.threat_investigator import ThreatInvestigator
 
 INTERFACE_LINE_RE = re.compile(r"^(\d+)\.\s+(\S+)\s+\((.+)\)\s*$")
 
@@ -112,6 +113,14 @@ class LiveMonitorManager:
                 recon_arp_high_targets=settings.threat_recon_arp_high_targets,
             )
         )
+        self._threat_investigator = ThreatInvestigator(
+            max_workspaces=settings.max_threat_alerts,
+            max_notes_per_alert=settings.max_investigation_notes_per_alert,
+            max_note_length=settings.max_investigation_note_length,
+            max_flows=settings.max_investigation_flows,
+            max_records_per_type=settings.max_investigation_records_per_type,
+            max_timeline_events=settings.max_investigation_timeline_events,
+        )
         self._seq: int = 0
 
     def list_interfaces(self) -> List[Dict[str, str]]:
@@ -189,6 +198,7 @@ class LiveMonitorManager:
             self._packets.clear()
             self._dpi_aggregator.clear()
             self._threat_detector.clear()
+            self._threat_investigator.clear()
             self._stderr_lines.clear()
             self._stats = _empty_stats()
             self._last_error = ""
@@ -488,18 +498,117 @@ class LiveMonitorManager:
     ) -> Dict[str, Any]:
         """Return bounded, deduplicated threat alerts without launching any capture."""
         with self._lock:
-            return self._threat_detector.get_alerts(
+            result = self._threat_detector.get_alerts(
                 limit=limit,
                 status=status,
                 severity=severity,
                 category=category,
                 search=search,
             )
+            for item in result.get("alerts", []):
+                ws_summary = self._threat_investigator.get_workspace_summary(item["id"])
+                item["disposition"] = ws_summary["disposition"]
+                item["note_count"] = ws_summary["note_count"]
+            return result
 
     def get_threat_rules(self) -> Dict[str, Any]:
         """Return configured heuristic threat detection rules and thresholds."""
         with self._lock:
             return self._threat_detector.get_rules()
+
+    def get_threat_alert_investigation(self, alert_id: str) -> Optional[Dict[str, Any]]:
+        """Return full investigation bundle for a retained alert ID, or None if missing."""
+        status = self.get_status()
+        with self._lock:
+            alert = self._threat_detector.get_alert_by_id(alert_id)
+            if alert is None:
+                return None
+            telemetry = self._dpi_aggregator.snapshot_telemetry_for_correlation()
+            thresholds = self._threat_detector.thresholds
+            return self._threat_investigator.get_investigation(
+                alert,
+                telemetry,
+                thresholds,
+                status=status,
+            )
+
+    def get_threat_alert_flows(
+        self, alert_id: str, limit: int = 100
+    ) -> Optional[Dict[str, Any]]:
+        """Return correlated flows and supporting telemetry for a retained alert ID."""
+        with self._lock:
+            alert = self._threat_detector.get_alert_by_id(alert_id)
+            if alert is None:
+                return None
+            telemetry = self._dpi_aggregator.snapshot_telemetry_for_correlation()
+            correlation = self._threat_investigator.correlate_alert(
+                alert,
+                telemetry,
+                flow_limit=limit,
+                record_limit=min(limit, settings.max_investigation_records_per_type),
+            )
+            return {
+                "alert_id": alert["id"],
+                "src_ip": alert["src_ip"],
+                **correlation,
+            }
+
+    def get_threat_alert_timeline(
+        self, alert_id: str, limit: int = 250
+    ) -> Optional[Dict[str, Any]]:
+        """Return chronological timeline of recorded & correlated events for an alert."""
+        with self._lock:
+            alert = self._threat_detector.get_alert_by_id(alert_id)
+            if alert is None:
+                return None
+            telemetry = self._dpi_aggregator.snapshot_telemetry_for_correlation()
+            correlation = self._threat_investigator.correlate_alert(alert, telemetry)
+            timeline = self._threat_investigator.build_timeline(
+                alert, correlation, limit=limit
+            )
+            return {
+                "alert_id": alert["id"],
+                **timeline,
+            }
+
+    def set_threat_alert_disposition(
+        self, alert_id: str, disposition: str
+    ) -> Optional[Dict[str, Any]]:
+        """Update manual analyst disposition in volatile workspace memory."""
+        with self._lock:
+            alert = self._threat_detector.get_alert_by_id(alert_id)
+            if alert is None:
+                return None
+            return self._threat_investigator.set_disposition(alert["id"], disposition)
+
+    def add_threat_alert_note(
+        self, alert_id: str, text: str
+    ) -> Optional[Dict[str, Any]]:
+        """Append bounded analyst note in volatile workspace memory."""
+        with self._lock:
+            alert = self._threat_detector.get_alert_by_id(alert_id)
+            if alert is None:
+                return None
+            return self._threat_investigator.add_note(alert["id"], text)
+
+    def export_threat_alert(
+        self, alert_id: str, fmt: str
+    ) -> Optional[tuple[str, str, Any]]:
+        """Generate structured JSON or tabular CSV evidence export for a retained alert."""
+        status = self.get_status()
+        with self._lock:
+            alert = self._threat_detector.get_alert_by_id(alert_id)
+            if alert is None:
+                return None
+            telemetry = self._dpi_aggregator.snapshot_telemetry_for_correlation()
+            thresholds = self._threat_detector.thresholds
+            return self._threat_investigator.export_investigation(
+                alert,
+                telemetry,
+                thresholds,
+                status=status,
+                fmt=fmt,
+            )
 
     def get_dpi_domains(
         self,

@@ -181,3 +181,80 @@ export async function fetchThreatRules() {
     method: "GET",
   });
 }
+
+export async function fetchThreatInvestigation(alertId) {
+  return requestJson(
+    `${API_BASE_URL}/api/threats/alerts/${encodeURIComponent(alertId)}/investigation`,
+    { method: "GET" }
+  );
+}
+
+export async function fetchThreatAlertFlows(alertId, { limit = 100 } = {}) {
+  const clamped = Math.min(150, Math.max(1, Number(limit) || 100));
+  const params = new URLSearchParams({ limit: String(clamped) });
+  return requestJson(
+    `${API_BASE_URL}/api/threats/alerts/${encodeURIComponent(alertId)}/flows?${params.toString()}`,
+    { method: "GET" }
+  );
+}
+
+export async function fetchThreatAlertTimeline(alertId, { limit = 200 } = {}) {
+  const clamped = Math.min(250, Math.max(1, Number(limit) || 200));
+  const params = new URLSearchParams({ limit: String(clamped) });
+  return requestJson(
+    `${API_BASE_URL}/api/threats/alerts/${encodeURIComponent(alertId)}/timeline?${params.toString()}`,
+    { method: "GET" }
+  );
+}
+
+export async function updateThreatAlertDisposition(alertId, disposition) {
+  return requestJson(
+    `${API_BASE_URL}/api/threats/alerts/${encodeURIComponent(alertId)}/disposition`,
+    {
+      method: "PUT",
+      body: JSON.stringify({ disposition }),
+    }
+  );
+}
+
+export async function addThreatAlertNote(alertId, text) {
+  return requestJson(
+    `${API_BASE_URL}/api/threats/alerts/${encodeURIComponent(alertId)}/notes`,
+    {
+      method: "POST",
+      body: JSON.stringify({ text }),
+    }
+  );
+}
+
+export async function downloadThreatAlertExport(alertId, format = "json") {
+  const normFmt = String(format || "json").toLowerCase();
+  const url = `${API_BASE_URL}/api/threats/alerts/${encodeURIComponent(alertId)}/export?format=${encodeURIComponent(normFmt)}`;
+  const controller = new AbortController();
+  const timerId = setTimeout(() => controller.abort(), 10000);
+  try {
+    const response = await fetch(url, {
+      method: "GET",
+      signal: controller.signal,
+    });
+    if (!response.ok) {
+      const errJson = await response.json().catch(() => null);
+      throw new Error(
+        errJson?.detail || `Export failed (HTTP ${response.status}).`
+      );
+    }
+    const blob = await response.blob();
+    const filename = `deeptrace-alert-${alertId}.${normFmt}`;
+    const objectUrl = URL.createObjectURL(blob);
+    const link = document.createElement("a");
+    link.href = objectUrl;
+    link.download = filename;
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+    setTimeout(() => URL.revokeObjectURL(objectUrl), 1500);
+    return filename;
+  } finally {
+    clearTimeout(timerId);
+  }
+}

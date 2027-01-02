@@ -1147,9 +1147,10 @@ Windows Network Adapter (Npcap)
 - **Deep Packet Inspection & Unified Protocol Tracking (`frontend/src/pages/DpiInspectionPage.jsx`, `backend/app/services/dpi_aggregator.py`, `backend/app/api/routes/dpi.py`)**:
   - Supports IPv4 and IPv6 TCP/UDP canonical bidirectional flow tracking (`tcp_flags`, `payload_len`, `inspection_source`), application classification, DNS query/response metadata (`dns_qr`, `dns_rcode`, `dns_qtype`), TLS SNI / HTTP Host extraction, ICMP/ICMPv6, ARP requests/replies, and other Ethernet EtherTypes.
   - Exposes `GET /api/dpi/summary`, `GET /api/dpi/flows`, `GET /api/dpi/domains`, and `GET /api/dpi/protocols`.
-- **Passive Threat Detection (`frontend/src/pages/ThreatDetectionPage.jsx`, `backend/app/services/threat_detector.py`, `backend/app/api/routes/threats.py`)**:
+- **Passive Threat Detection & Alert Investigation (`frontend/src/pages/ThreatDetectionPage.jsx`, `frontend/src/components/AlertInvestigationView.jsx`, `backend/app/services/threat_detector.py`, `backend/app/services/threat_investigator.py`, `backend/app/api/routes/threats.py`)**:
   - Evaluates sliding-window heuristics passively (no automatic blocking) across `PORT_SCAN`, `EXCESSIVE_CONNECTIONS`, `SUSPICIOUS_DNS`, and `NETWORK_RECON` with bounded source/alert state, duplicate suppression, and `ACTIVE` -> `RESOLVED` lifecycle tracking.
-  - Exposes `GET /api/threats/summary`, `GET /api/threats/alerts`, and `GET /api/threats/rules`.
+  - Provides per-alert investigation views with rule/threshold rationale, IPv4/IPv6 flow, DNS, SNI/Host, ICMP, and ARP correlation, chronological activity timelines, volatile in-memory analyst notes and dispositions, and bounded JSON/CSV evidence export (raw payloads excluded).
+  - Exposes `GET /api/threats/summary`, `GET /api/threats/alerts`, `GET /api/threats/rules`, `GET /api/threats/alerts/{alert_id}/investigation`, `GET /api/threats/alerts/{alert_id}/flows`, `GET /api/threats/alerts/{alert_id}/timeline`, `PUT /api/threats/alerts/{alert_id}/disposition`, `POST /api/threats/alerts/{alert_id}/notes`, and `GET /api/threats/alerts/{alert_id}/export?format=json|csv`.
 - **SOC Dashboard Branding (`frontend/src/App.jsx`, `frontend/src/index.css`, `frontend/public/deeptrace-logo.webp`)**:
   - Features stationary DeepTrace AI brand badges in the sidebar, mobile header, and overview card paired with a full-viewport glowing and roaming background emblem.
 
