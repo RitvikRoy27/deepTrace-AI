@@ -5,6 +5,7 @@
 #include <unordered_map>
 #include <shared_mutex>
 #include <mutex>
+#include <list>
 #include <vector>
 #include <chrono>
 #include <functional>
@@ -36,6 +37,26 @@ public:
     // Get existing connection (returns nullptr if not found)
     Connection* getConnection(const FiveTuple& tuple);
     
+    struct FlowStateSnapshot {
+        ConnectionState state = ConnectionState::NEW;
+        AppType app_type = AppType::UNKNOWN;
+        InspectionSource inspection_source = InspectionSource::NONE;
+        std::string sni;
+    };
+
+    // Update connection counters (and TCP state when is_tcp is true) under mutex_
+    FlowStateSnapshot updateConnectionAndTCPState(Connection* conn,
+                                                  const FiveTuple& tuple,
+                                                  size_t packet_size,
+                                                  bool is_tcp,
+                                                  uint8_t tcp_flags);
+
+    // Update TCP connection state under mutex_
+    void updateTCPState(Connection* conn, uint8_t tcp_flags);
+
+    // Read a thread-safe snapshot of classification/blocking/lifecycle state
+    FlowStateSnapshot getFlowState(const Connection* conn) const;
+
     // Update connection with new packet
     void updateConnection(Connection* conn, size_t packet_size, bool is_outbound);
     
@@ -81,8 +102,14 @@ private:
     int fp_id_;
     size_t max_connections_;
     
-    // Connection table keyed by canonical bidirectional FiveTuple
-    std::unordered_map<FiveTuple, Connection, FiveTupleHash> connections_;
+    // Intrusive O(1) LRU node: MRU at lru_list_.begin(), LRU at prev(lru_list_.end())
+    struct LRUEntry {
+        FiveTuple key;
+        Connection conn;
+    };
+    std::list<LRUEntry> lru_list_;
+    // Connection index keyed by canonical bidirectional FiveTuple
+    std::unordered_map<FiveTuple, std::list<LRUEntry>::iterator, FiveTupleHash> connections_;
     mutable std::mutex mutex_;
     
     // Statistics
@@ -90,8 +117,11 @@ private:
     size_t classified_count_ = 0;
     size_t blocked_count_ = 0;
     
-    // For LRU eviction if table gets full
+    // O(1) eviction of least-recently-used connection
     void evictOldest();
+
+    // Caller must hold mutex_
+    static void applyTCPStateLocked(Connection* conn, uint8_t tcp_flags);
 };
 
 // ============================================================================

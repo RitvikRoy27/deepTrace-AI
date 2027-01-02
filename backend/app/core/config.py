@@ -41,6 +41,10 @@ class Settings:
     max_threat_alerts: int = 200
     threat_resolve_timeout_seconds: float = 90.0
 
+    # ML Flow Feature Extraction limits (Step 8.1)
+    max_feature_flows: int = 1000
+    feature_flow_idle_timeout_seconds: float = 300.0
+
     # Threat Investigation & Correlation limits (bounded volatile memory)
     max_investigation_notes_per_alert: int = 50
     max_investigation_note_length: int = 1000

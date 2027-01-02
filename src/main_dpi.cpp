@@ -9,7 +9,11 @@
 #endif
 
 #include <atomic>
+#include <cctype>
+#include <cerrno>
+#include <climits>
 #include <csignal>
+#include <cstdlib>
 #include <iostream>
 #include <sstream>
 #include <string>
@@ -82,7 +86,46 @@ int printInterfaces() {
         }
     }
     std::cout << "\nUse an index (e.g. --live 1), adapter name, or exact device string.\n";
-    return 0;
+    return interfaces.empty() ? 0 : 0;
+}
+
+bool requireArgValue(const std::string& flag, int& index, int argc, char* argv[], const char*& out_val) {
+    if (index + 1 >= argc) {
+        std::cerr << "Error: Missing value for " << flag << "\n";
+        return false;
+    }
+    out_val = argv[++index];
+    return true;
+}
+
+bool parseIntArg(const std::string& flag,
+                 const char* raw,
+                 long long min_val,
+                 long long max_val,
+                 int& out_val) {
+    if (!raw || raw[0] == '\0') {
+        std::cerr << "Error: Empty integer value for " << flag << "\n";
+        return false;
+    }
+    const unsigned char first = static_cast<unsigned char>(raw[0]);
+    if (!std::isdigit(first) && raw[0] != '-' && raw[0] != '+') {
+        std::cerr << "Error: Invalid integer value '" << raw << "' for " << flag << "\n";
+        return false;
+    }
+    errno = 0;
+    char* end = nullptr;
+    long long parsed = std::strtoll(raw, &end, 10);
+    if (errno == ERANGE || end == raw || *end != '\0' || parsed < INT_MIN || parsed > INT_MAX) {
+        std::cerr << "Error: Invalid or out-of-range integer '" << raw << "' for " << flag << "\n";
+        return false;
+    }
+    if (parsed < min_val || parsed > max_val) {
+        std::cerr << "Error: Value " << parsed << " for " << flag
+                  << " must be between " << min_val << " and " << max_val << "\n";
+        return false;
+    }
+    out_val = static_cast<int>(parsed);
+    return true;
 }
 
 } // namespace
@@ -110,8 +153,8 @@ Live & Stream Mode Options:
   --live <interface>     Capture live packets (index, description, or device name)
   --stdin                Read continuous PCAP packet stream from standard input
   --output <file.pcap>   Optional output PCAP file for forwarded packets
-  --duration <seconds>   Stop capture/stream automatically after N seconds
-  --stats-interval <sec> Live status interval in stream mode (default: 5, 0=off)
+  --duration <seconds>   Stop capture/stream automatically after N seconds (0 = unlimited)
+  --stats-interval <sec> Live status interval in stream mode (default: 5, range: 1-3600)
   --json-stream          Emit NDJSON packet and stats telemetry to stdout
 
 Filtering & Engine Options:
@@ -161,41 +204,52 @@ int main(int argc, char* argv[]) {
     std::vector<std::string> positional;
     for (int i = 1; i < argc; i++) {
         std::string arg = argv[i];
+        const char* val = nullptr;
 
         if (arg == "--help" || arg == "-h") {
             printUsage(argv[0]);
             return 0;
         } else if (arg == "--list-interfaces") {
             list_interfaces = true;
-        } else if (arg == "--live" && i + 1 < argc) {
+        } else if (arg == "--live") {
+            if (!requireArgValue(arg, i, argc, argv, val)) return 1;
             live_mode = true;
-            live_interface = argv[++i];
+            live_interface = val;
         } else if (arg == "--stdin") {
             stdin_mode = true;
-        } else if ((arg == "--output" || arg == "-o") && i + 1 < argc) {
-            output_file = argv[++i];
-        } else if (arg == "--duration" && i + 1 < argc) {
-            duration_seconds = std::stoi(argv[++i]);
-        } else if (arg == "--stats-interval" && i + 1 < argc) {
-            stats_interval_seconds = std::stoi(argv[++i]);
+        } else if (arg == "--output" || arg == "-o") {
+            if (!requireArgValue(arg, i, argc, argv, val)) return 1;
+            output_file = val;
+        } else if (arg == "--duration") {
+            if (!requireArgValue(arg, i, argc, argv, val)) return 1;
+            if (!parseIntArg(arg, val, 0, 2592000, duration_seconds)) return 1;
+        } else if (arg == "--stats-interval") {
+            if (!requireArgValue(arg, i, argc, argv, val)) return 1;
+            if (!parseIntArg(arg, val, 1, 3600, stats_interval_seconds)) return 1;
             stats_interval_set = true;
         } else if (arg == "--json-stream") {
             config.json_stream = true;
             if (!stats_interval_set) {
                 stats_interval_seconds = 1;
             }
-        } else if (arg == "--block-ip" && i + 1 < argc) {
-            block_ips.push_back(argv[++i]);
-        } else if (arg == "--block-app" && i + 1 < argc) {
-            block_apps.push_back(argv[++i]);
-        } else if (arg == "--block-domain" && i + 1 < argc) {
-            block_domains.push_back(argv[++i]);
-        } else if (arg == "--rules" && i + 1 < argc) {
-            rules_file = argv[++i];
-        } else if (arg == "--lbs" && i + 1 < argc) {
-            config.num_load_balancers = std::stoi(argv[++i]);
-        } else if (arg == "--fps" && i + 1 < argc) {
-            config.fps_per_lb = std::stoi(argv[++i]);
+        } else if (arg == "--block-ip") {
+            if (!requireArgValue(arg, i, argc, argv, val)) return 1;
+            block_ips.push_back(val);
+        } else if (arg == "--block-app") {
+            if (!requireArgValue(arg, i, argc, argv, val)) return 1;
+            block_apps.push_back(val);
+        } else if (arg == "--block-domain") {
+            if (!requireArgValue(arg, i, argc, argv, val)) return 1;
+            block_domains.push_back(val);
+        } else if (arg == "--rules") {
+            if (!requireArgValue(arg, i, argc, argv, val)) return 1;
+            rules_file = val;
+        } else if (arg == "--lbs") {
+            if (!requireArgValue(arg, i, argc, argv, val)) return 1;
+            if (!parseIntArg(arg, val, 1, 64, config.num_load_balancers)) return 1;
+        } else if (arg == "--fps") {
+            if (!requireArgValue(arg, i, argc, argv, val)) return 1;
+            if (!parseIntArg(arg, val, 1, 64, config.fps_per_lb)) return 1;
         } else if (arg == "--verbose") {
             config.verbose = true;
         } else if (!arg.empty() && arg[0] == '-') {
@@ -205,6 +259,11 @@ int main(int argc, char* argv[]) {
         } else {
             positional.push_back(arg);
         }
+    }
+
+    if (static_cast<long long>(config.num_load_balancers) * config.fps_per_lb > 256) {
+        std::cerr << "Error: Total worker threads (--lbs * --fps) cannot exceed 256\n";
+        return 1;
     }
 
     if (list_interfaces) {

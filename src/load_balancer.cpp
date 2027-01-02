@@ -1,6 +1,7 @@
 #include "load_balancer.h"
 #include <iostream>
 #include <chrono>
+#include <mutex>
 
 namespace DPI {
 
@@ -29,7 +30,8 @@ void LoadBalancer::start() {
     running_ = true;
     thread_ = std::thread(&LoadBalancer::run, this);
     
-    std::cout << "[LB" << lb_id_ << "] Started (serving FP" 
+    std::lock_guard<std::mutex> log_lock(diagnosticStderrMutex());
+    std::cerr << "[LB" << lb_id_ << "] Started (serving FP" 
               << fp_start_id_ << "-FP" << (fp_start_id_ + num_fps_ - 1) << ")\n";
 }
 
@@ -43,7 +45,8 @@ void LoadBalancer::stop() {
         thread_.join();
     }
     
-    std::cout << "[LB" << lb_id_ << "] Stopped\n";
+    std::lock_guard<std::mutex> log_lock(diagnosticStderrMutex());
+    std::cerr << "[LB" << lb_id_ << "] Stopped\n";
 }
 
 void LoadBalancer::run() {
@@ -111,7 +114,8 @@ LBManager::LBManager(int num_lbs, int fps_per_lb,
         lbs_.push_back(std::make_unique<LoadBalancer>(lb_id, lb_fp_queues, fp_start));
     }
     
-    std::cout << "[LBManager] Created " << num_lbs << " load balancers, "
+    std::lock_guard<std::mutex> log_lock(diagnosticStderrMutex());
+    std::cerr << "[LBManager] Created " << num_lbs << " load balancers, "
               << fps_per_lb << " FPs each\n";
 }
 

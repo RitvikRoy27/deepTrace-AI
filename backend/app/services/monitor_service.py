@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
 import re
 import subprocess
@@ -12,10 +13,93 @@ from typing import Any, Deque, Dict, List, Optional
 
 from app.core.config import settings
 from app.services.dpi_aggregator import DpiAggregator
+from app.services.flow_feature_extractor import FlowFeatureExtractor
 from app.services.threat_detector import ThreatDetector, ThreatThresholds
 from app.services.threat_investigator import ThreatInvestigator
 
+logger = logging.getLogger("deeptrace.monitor")
+
 INTERFACE_LINE_RE = re.compile(r"^(\d+)\.\s+(\S+)\s+\((.+)\)\s*$")
+
+
+SUPPORTED_EXPLICIT_PROTOCOLS = frozenset(
+    {
+        "TCP",
+        "UDP",
+        "IPv6-TCP",
+        "IPv6-UDP",
+        "ICMP",
+        "ICMPv6",
+        "ARP",
+    }
+)
+
+
+def packet_matches_filter(
+    pkt: Dict[str, Any],
+    protocol: Optional[str] = None,
+    ip_version: Optional[int] = None,
+    search: Optional[str] = None,
+) -> bool:
+    """Match a packet metadata dict against protocol/IP-version and search filters."""
+    if ip_version is not None and int(pkt.get("ip_version", 0)) != ip_version:
+        return False
+
+    if protocol and protocol.strip():
+        target = protocol.strip().upper()
+        proto = str(pkt.get("protocol", ""))
+        proto_upper = proto.upper()
+        pkt_ip_ver = int(pkt.get("ip_version", 0))
+
+        if target == "ALL":
+            pass
+        elif target == "IPV4":
+            if pkt_ip_ver != 4:
+                return False
+        elif target == "IPV6":
+            if pkt_ip_ver != 6:
+                return False
+        elif target == "TCP":
+            if proto_upper not in ("TCP", "IPV6-TCP"):
+                return False
+        elif target == "UDP":
+            if proto_upper not in ("UDP", "IPV6-UDP"):
+                return False
+        elif target == "ICMP":
+            if proto_upper not in ("ICMP", "ICMPV6"):
+                return False
+        elif target == "ARP":
+            if proto_upper != "ARP":
+                return False
+        elif target == "OTHER":
+            if proto in SUPPORTED_EXPLICIT_PROTOCOLS:
+                return False
+        else:
+            if proto_upper != target:
+                return False
+
+    if search and search.strip():
+        q = search.strip().lower()
+        haystacks = (
+            str(pkt.get("src_ip", "")),
+            str(pkt.get("dst_ip", "")),
+            str(pkt.get("src_port", "")),
+            str(pkt.get("dst_port", "")),
+            str(pkt.get("protocol", "")),
+            str(pkt.get("app", "")),
+            str(pkt.get("sni", "")),
+            str(pkt.get("tcp_flags", "")),
+            str(pkt.get("inspection_source", "")),
+            str(pkt.get("ether_type", "")),
+            str(pkt.get("ether_type_name", "")),
+            str(pkt.get("arp_op", "")),
+            str(pkt.get("sender_ip", "")),
+            str(pkt.get("target_ip", "")),
+        )
+        if not any(q in field.lower() for field in haystacks if field):
+            return False
+
+    return True
 
 
 class CaptureAlreadyRunningError(RuntimeError):
@@ -59,6 +143,7 @@ class LiveMonitorManager:
 
         self._packets: Deque[Dict[str, Any]] = deque(maxlen=settings.max_packet_buffer)
         self._stderr_lines: Deque[str] = deque(maxlen=40)
+        self._ingest_errors: int = 0
         self._stats: Dict[str, Any] = _empty_stats()
         self._dpi_aggregator = DpiAggregator(
             max_flows=settings.max_dpi_flows,
@@ -120,6 +205,10 @@ class LiveMonitorManager:
             max_flows=settings.max_investigation_flows,
             max_records_per_type=settings.max_investigation_records_per_type,
             max_timeline_events=settings.max_investigation_timeline_events,
+        )
+        self._flow_feature_extractor = FlowFeatureExtractor(
+            max_flows=settings.max_feature_flows,
+            idle_timeout_seconds=settings.feature_flow_idle_timeout_seconds,
         )
         self._seq: int = 0
 
@@ -199,7 +288,9 @@ class LiveMonitorManager:
             self._dpi_aggregator.clear()
             self._threat_detector.clear()
             self._threat_investigator.clear()
+            self._flow_feature_extractor.clear()
             self._stderr_lines.clear()
+            self._ingest_errors = 0
             self._stats = _empty_stats()
             self._last_error = ""
             self._stopped_at = None
@@ -396,43 +487,44 @@ class LiveMonitorManager:
         self,
         limit: int = 100,
         protocol: Optional[str] = None,
+        ip_version: Optional[int] = None,
         search: Optional[str] = None,
     ) -> List[Dict[str, Any]]:
         with self._lock:
             items = list(self._packets)
 
-        if protocol and protocol.upper() != "ALL":
-            target = protocol.upper()
-            if target == "OTHER":
-                items = [p for p in items if p["protocol"] not in ("TCP", "UDP")]
-            else:
-                items = [p for p in items if p["protocol"].upper() == target]
-
-        if search and search.strip():
-            q = search.strip().lower()
+        if (protocol and protocol.strip().upper() != "ALL") or ip_version is not None or (search and search.strip()):
             items = [
                 p
                 for p in items
-                if q in p["src_ip"].lower()
-                or q in p["dst_ip"].lower()
-                or q in str(p["src_port"])
-                or q in str(p["dst_port"])
-                or q in p["protocol"].lower()
-                or q in p.get("app", "").lower()
-                or q in p.get("sni", "").lower()
-                or q in p.get("tcp_flags", "").lower()
-                or q in p.get("inspection_source", "").lower()
+                if packet_matches_filter(
+                    p,
+                    protocol=protocol,
+                    ip_version=ip_version,
+                    search=search,
+                )
             ]
 
         if limit > 0:
             items = items[-limit:]
         return list(reversed(items))  # Newest first for SOC table display
 
-    def get_snapshot(self, limit: int = 100) -> Dict[str, Any]:
+    def get_snapshot(
+        self,
+        limit: int = 100,
+        protocol: Optional[str] = None,
+        ip_version: Optional[int] = None,
+        search: Optional[str] = None,
+    ) -> Dict[str, Any]:
         return {
             "status": self.get_status(),
             "stats": self.get_stats(),
-            "packets": self.get_packets(limit=limit),
+            "packets": self.get_packets(
+                limit=limit,
+                protocol=protocol,
+                ip_version=ip_version,
+                search=search,
+            ),
         }
 
     def get_dpi_summary(self, top_n: int = 20) -> Dict[str, Any]:
@@ -626,6 +718,25 @@ class LiveMonitorManager:
                 search=search,
             )
 
+    def get_flow_feature_schema(self) -> Dict[str, Any]:
+        """Return the canonical ML network-flow feature schema."""
+        return self._flow_feature_extractor.get_schema()
+
+    def get_flow_features(
+        self,
+        *,
+        limit: int = 200,
+        min_packets: int = 1,
+        only_closed: bool = False,
+    ) -> Dict[str, Any]:
+        """Return bounded numerical flow feature vectors extracted from live telemetry."""
+        with self._lock:
+            return self._flow_feature_extractor.get_flow_features(
+                limit=limit,
+                min_packets=min_packets,
+                only_closed=only_closed,
+            )
+
     def get_seq(self) -> int:
         with self._lock:
             return self._seq
@@ -735,8 +846,7 @@ class LiveMonitorManager:
                     pkt_record[opt_key] = event[opt_key]
 
             self._packets.append(pkt_record)
-            self._dpi_aggregator.observe_packet(pkt_record)
-            self._threat_detector.observe_packet(pkt_record)
+            self._dispatch_packet_consumers_locked(pkt_record)
 
             # Keep live counters responsive immediately as packets arrive (matching C++ TCP/UDP scope)
             self._stats["total_packets"] += 1
@@ -773,6 +883,26 @@ class LiveMonitorManager:
             self._dpi_aggregator.observe_stats(event)
             self._seq += 1
 
+    def _record_ingest_diagnostic_locked(self, source: str, exc: Exception) -> None:
+        self._ingest_errors += 1
+        msg = f"[{source}] {type(exc).__name__}: {exc}"
+        self._stderr_lines.append(msg)
+        logger.exception("NDJSON packet ingestion failure (%s)", source)
+
+    def _dispatch_packet_consumers_locked(self, pkt_record: Dict[str, Any]) -> None:
+        try:
+            self._dpi_aggregator.observe_packet(pkt_record)
+        except Exception as exc:
+            self._record_ingest_diagnostic_locked("dpi_aggregator", exc)
+        try:
+            self._threat_detector.observe_packet(pkt_record)
+        except Exception as exc:
+            self._record_ingest_diagnostic_locked("threat_detector", exc)
+        try:
+            self._flow_feature_extractor.observe_packet(pkt_record)
+        except Exception as exc:
+            self._record_ingest_diagnostic_locked("flow_feature_extractor", exc)
+
     def _read_dpi_stdout(self, proc: subprocess.Popen[str]) -> None:
         if proc.stdout is None:
             return
@@ -789,7 +919,15 @@ class LiveMonitorManager:
                     continue
 
                 with self._lock:
-                    self._ingest_dpi_event_locked(event)
+                    try:
+                        self._ingest_dpi_event_locked(event)
+                    except Exception as exc:
+                        self._record_ingest_diagnostic_locked("ndjson_ingest", exc)
+        except Exception as exc:
+            with self._lock:
+                self._record_ingest_diagnostic_locked("dpi_stdout_reader", exc)
+                if not self._last_error:
+                    self._last_error = f"DPI stdout reader failed: {exc}"
         finally:
             rc = proc.wait()
             with self._lock:

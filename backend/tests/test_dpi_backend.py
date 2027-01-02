@@ -411,6 +411,95 @@ class DpiBackendIntegrationTests(unittest.TestCase):
 
         anyio.run(run_proto_checks)
 
+    def test_live_monitor_packet_filtering_ipv4_ipv6_protocols_and_other(self) -> None:
+        multi_events = _load_real_cpp_ndjson_bytes(_build_multiprotocol_test_pcap())
+        with monitor_manager._lock:
+            for ev in multi_events:
+                monitor_manager._ingest_dpi_event_locked(ev)
+
+        app = create_app()
+
+        async def run_filter_checks() -> None:
+            # ALL returns every captured packet (14 total)
+            code, all_resp = await _asgi_get(app, "/api/monitor/packets", {"limit": 100, "protocol": "ALL"})
+            self.assertEqual(code, 200)
+            self.assertEqual(all_resp["count"], 14)
+
+            # IPV4 filters strictly by ip_version == 4 (2 TCP + 1 UDP + 2 ICMP + 1 GRE = 6)
+            code, v4_resp = await _asgi_get(app, "/api/monitor/packets", {"limit": 100, "protocol": "IPV4"})
+            self.assertEqual(code, 200)
+            self.assertEqual(v4_resp["count"], 6)
+            self.assertTrue(all(p["ip_version"] == 4 for p in v4_resp["packets"]))
+            self.assertEqual({p["protocol"] for p in v4_resp["packets"]}, {"TCP", "UDP", "ICMP", "IPv4-Proto(47)"})
+
+            # IPV6 filters strictly by ip_version == 6 (2 IPv6-TCP + 1 IPv6-UDP + 2 ICMPv6 = 5)
+            code, v6_resp = await _asgi_get(app, "/api/monitor/packets", {"limit": 100, "protocol": "IPV6"})
+            self.assertEqual(code, 200)
+            self.assertEqual(v6_resp["count"], 5)
+            self.assertTrue(all(p["ip_version"] == 6 for p in v6_resp["packets"]))
+            self.assertEqual({p["protocol"] for p in v6_resp["packets"]}, {"IPv6-TCP", "IPv6-UDP", "ICMPv6"})
+
+            # TCP / UDP / ICMP span IPv4 + IPv6 variants consistently
+            code, tcp_resp = await _asgi_get(app, "/api/monitor/packets", {"limit": 100, "protocol": "TCP"})
+            self.assertEqual(code, 200)
+            self.assertEqual(tcp_resp["count"], 4)
+            self.assertEqual({p["protocol"] for p in tcp_resp["packets"]}, {"TCP", "IPv6-TCP"})
+
+            code, udp_resp = await _asgi_get(app, "/api/monitor/packets", {"limit": 100, "protocol": "UDP"})
+            self.assertEqual(code, 200)
+            self.assertEqual(udp_resp["count"], 2)
+            self.assertEqual({p["protocol"] for p in udp_resp["packets"]}, {"UDP", "IPv6-UDP"})
+
+            code, icmp_resp = await _asgi_get(app, "/api/monitor/packets", {"limit": 100, "protocol": "ICMP"})
+            self.assertEqual(code, 200)
+            self.assertEqual(icmp_resp["count"], 4)
+            self.assertEqual({p["protocol"] for p in icmp_resp["packets"]}, {"ICMP", "ICMPv6"})
+
+            # ARP filters strictly ARP packets (2)
+            code, arp_resp = await _asgi_get(app, "/api/monitor/packets", {"limit": 100, "protocol": "ARP"})
+            self.assertEqual(code, 200)
+            self.assertEqual(arp_resp["count"], 2)
+            self.assertTrue(all(p["protocol"] == "ARP" for p in arp_resp["packets"]))
+
+            # OTHER excludes all explicitly supported protocols (TCP, UDP, IPv6-TCP, IPv6-UDP, ICMP, ICMPv6, ARP)
+            code, other_resp = await _asgi_get(app, "/api/monitor/packets", {"limit": 100, "protocol": "OTHER"})
+            self.assertEqual(code, 200)
+            self.assertEqual(other_resp["count"], 2)
+            self.assertEqual({p["protocol"] for p in other_resp["packets"]}, {"LLDP", "IPv4-Proto(47)"})
+
+            # Combined protocol + search + explicit ip_version filtering
+            code, combo_v4 = await _asgi_get(
+                app, "/api/monitor/packets", {"limit": 100, "protocol": "IPV4", "search": "youtube"}
+            )
+            self.assertEqual(code, 200)
+            self.assertEqual(combo_v4["count"], 2)
+            self.assertTrue(all(p["ip_version"] == 4 and p["app"] == "YouTube" for p in combo_v4["packets"]))
+            self.assertTrue(any(p["sni"] == "www.youtube.com" for p in combo_v4["packets"]))
+
+            code, tcp_v4_only = await _asgi_get(
+                app, "/api/monitor/packets", {"limit": 100, "protocol": "TCP", "ip_version": 4}
+            )
+            self.assertEqual(code, 200)
+            self.assertEqual(tcp_v4_only["count"], 2)
+            self.assertTrue(all(p["protocol"] == "TCP" and p["ip_version"] == 4 for p in tcp_v4_only["packets"]))
+
+            # Exact protocol backward compatibility
+            code, v6_tcp = await _asgi_get(app, "/api/monitor/packets", {"limit": 100, "protocol": "IPv6-TCP"})
+            self.assertEqual(code, 200)
+            self.assertEqual(v6_tcp["count"], 2)
+
+            # Invalid ip_version rejected with HTTP 400
+            code, bad_ip_ver = await _asgi_get(app, "/api/monitor/packets", {"ip_version": 5})
+            self.assertEqual(code, 400)
+            self.assertIn("Invalid ip_version", bad_ip_ver["detail"])
+
+        anyio.run(run_filter_checks)
+
+        # SSE snapshot filtering uses the same filter rules
+        snap_v4 = monitor_manager.get_snapshot(limit=100, protocol="IPV4")
+        self.assertEqual(len(snap_v4["packets"]), 6)
+        self.assertTrue(all(p["ip_version"] == 4 for p in snap_v4["packets"]))
+
 
 if __name__ == "__main__":
     unittest.main()

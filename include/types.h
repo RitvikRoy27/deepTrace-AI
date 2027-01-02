@@ -10,8 +10,14 @@
 #include <atomic>
 #include <optional>
 #include <tuple>
+#include <mutex>
 
 namespace DPI {
+
+inline std::mutex& diagnosticStderrMutex() {
+    static std::mutex mtx;
+    return mtx;
+}
 
 // ============================================================================
 // IPAddress: Unified IPv4 (4-byte) and IPv6 (16-byte) representation

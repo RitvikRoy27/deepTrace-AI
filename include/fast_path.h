@@ -107,7 +107,9 @@ private:
     PacketAction processPacket(PacketJob& job);
     
     // Inspect packet payload for classification
-    void inspectPayload(PacketJob& job, Connection* conn);
+    void inspectPayload(PacketJob& job,
+                        Connection* conn,
+                        ConnectionState current_state);
     
     // Extract SNI from TLS Client Hello
     bool tryExtractSNI(const PacketJob& job, Connection* conn);
@@ -115,8 +117,10 @@ private:
     // Extract Host from HTTP request
     bool tryExtractHTTPHost(const PacketJob& job, Connection* conn);
     
-    // Check if packet matches any blocking rules
-    PacketAction checkRules(const PacketJob& job, Connection* conn);
+    // Check if packet matches any blocking rules using thread-safe snapshot
+    PacketAction checkRules(const PacketJob& job,
+                            Connection* conn,
+                            const ConnectionTracker::FlowStateSnapshot& flow_state);
     
     // Update TCP connection state
     void updateTCPState(Connection* conn, uint8_t tcp_flags);

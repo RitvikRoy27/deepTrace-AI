@@ -71,10 +71,21 @@ def get_monitor_stats() -> Dict[str, Any]:
 def get_monitor_packets(
     limit: int = Query(default=100, ge=1, le=500),
     protocol: Optional[str] = Query(default=None),
+    ip_version: Optional[int] = Query(default=None),
     search: Optional[str] = Query(default=None),
 ) -> Dict[str, Any]:
     """Return recent packet metadata from the bounded ring buffer."""
-    packets = monitor_manager.get_packets(limit=limit, protocol=protocol, search=search)
+    if ip_version is not None and ip_version not in (4, 6):
+        raise HTTPException(
+            status_code=400,
+            detail="Invalid ip_version. Allowed values: 4, 6.",
+        )
+    packets = monitor_manager.get_packets(
+        limit=limit,
+        protocol=protocol,
+        ip_version=ip_version,
+        search=search,
+    )
     return {
         "count": len(packets),
         "packets": packets,
@@ -85,8 +96,16 @@ def get_monitor_packets(
 async def stream_monitor_events(
     request: Request,
     limit: int = Query(default=100, ge=1, le=500),
+    protocol: Optional[str] = Query(default=None),
+    ip_version: Optional[int] = Query(default=None),
+    search: Optional[str] = Query(default=None),
 ) -> StreamingResponse:
     """Stream live monitor snapshots over Server-Sent Events (SSE)."""
+    if ip_version is not None and ip_version not in (4, 6):
+        raise HTTPException(
+            status_code=400,
+            detail="Invalid ip_version. Allowed values: 4, 6.",
+        )
 
     async def event_generator() -> AsyncGenerator[str, None]:
         last_seq = -1
@@ -97,7 +116,12 @@ async def stream_monitor_events(
 
             current_seq = monitor_manager.get_seq()
             if current_seq != last_seq or ticks >= 5:
-                snapshot = monitor_manager.get_snapshot(limit=limit)
+                snapshot = monitor_manager.get_snapshot(
+                    limit=limit,
+                    protocol=protocol,
+                    ip_version=ip_version,
+                    search=search,
+                )
                 last_seq = snapshot["status"]["seq"]
                 ticks = 0
                 yield f"event: snapshot\ndata: {json.dumps(snapshot)}\n\n"

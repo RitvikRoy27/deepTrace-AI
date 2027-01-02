@@ -267,6 +267,7 @@ class ThreatDetector:
 
         if protocol in ("TCP", "IPv6-TCP"):
             self._observe_tcp(
+                pkt=pkt,
                 pkt_ts=pkt_ts,
                 src_ip=src_ip,
                 dst_ip=dst_ip,
@@ -306,6 +307,7 @@ class ThreatDetector:
     def _observe_tcp(
         self,
         *,
+        pkt: Dict[str, Any],
         pkt_ts: float,
         src_ip: str,
         dst_ip: str,
@@ -317,6 +319,22 @@ class ThreatDetector:
         if not src_ip or not dst_ip:
             return
         tokens = set(tcp_flags.split())
+
+        # Support DNS over TCP port 53 when C++ DNS extractor provides dns_qr metadata
+        if (
+            (dst_port == 53 or src_port == 53)
+            and "dns_qr" in pkt
+            and pkt.get("dns_qr") is not None
+        ):
+            self._record_dns_packet(
+                pkt=pkt,
+                pkt_ts=pkt_ts,
+                src_ip=src_ip,
+                dst_ip=dst_ip,
+                src_port=src_port,
+                dst_port=dst_port,
+                ip_version=ip_version,
+            )
 
         # Track server responses (SYN ACK / RST) back onto the initiating client's probes
         if ("SYN" in tokens and "ACK" in tokens) or ("RST" in tokens):
@@ -353,6 +371,45 @@ class ThreatDetector:
         self._evaluate_tcp_port_scan_and_recon(src_ip, src_act, pkt_ts)
         self._evaluate_excessive_connections(src_ip, src_act, pkt_ts)
 
+    def _record_dns_packet(
+        self,
+        *,
+        pkt: Dict[str, Any],
+        pkt_ts: float,
+        src_ip: str,
+        dst_ip: str,
+        src_port: int,
+        dst_port: int,
+        ip_version: int,
+    ) -> None:
+        domain = str(pkt.get("sni", "")).strip()
+        has_qr = "dns_qr" in pkt and pkt.get("dns_qr") is not None
+        if has_qr:
+            self._dns_response_telemetry_seen = True
+            qr = _safe_nonneg_int(pkt.get("dns_qr", 0))
+            rcode = _safe_nonneg_int(pkt.get("dns_rcode", 0))
+        else:
+            qr = 1 if src_port == 53 else 0
+            rcode = 0
+
+        if qr == 0 and dst_port == 53 and not _is_multicast_or_broadcast(dst_ip):
+            src_act = self._get_or_create_source(src_ip, ip_version)
+            self._prune_deque_left(
+                src_act.dns_queries, pkt_ts - self._cfg.dns_window
+            )
+            src_act.dns_queries.append((pkt_ts, domain, dst_ip))
+            self._evaluate_dns(src_ip, src_act, pkt_ts)
+        elif qr == 1 and has_qr and rcode in _DNS_FAILURE_RCODES:
+            # Attribute DNS NXDOMAIN/SERVFAIL failures to the requesting client (dst_ip)
+            client_ip = dst_ip
+            client_ver = _infer_ip_version(client_ip)
+            client_act = self._get_or_create_source(client_ip, client_ver)
+            self._prune_deque_left(
+                client_act.dns_failures, pkt_ts - self._cfg.dns_window
+            )
+            client_act.dns_failures.append((pkt_ts, domain, rcode, src_ip))
+            self._evaluate_dns(client_ip, client_act, pkt_ts)
+
     def _observe_udp(
         self,
         *,
@@ -373,33 +430,15 @@ class ThreatDetector:
 
         # DNS inspection on port 53
         if dst_port == 53 or src_port == 53:
-            domain = str(pkt.get("sni", "")).strip()
-            has_qr = "dns_qr" in pkt and pkt.get("dns_qr") is not None
-            if has_qr:
-                self._dns_response_telemetry_seen = True
-                qr = _safe_nonneg_int(pkt.get("dns_qr", 0))
-                rcode = _safe_nonneg_int(pkt.get("dns_rcode", 0))
-            else:
-                qr = 1 if src_port == 53 else 0
-                rcode = 0
-
-            if qr == 0 and dst_port == 53 and not _is_multicast_or_broadcast(dst_ip):
-                src_act = self._get_or_create_source(src_ip, ip_version)
-                self._prune_deque_left(
-                    src_act.dns_queries, pkt_ts - self._cfg.dns_window
-                )
-                src_act.dns_queries.append((pkt_ts, domain, dst_ip))
-                self._evaluate_dns(src_ip, src_act, pkt_ts)
-            elif qr == 1 and has_qr and rcode in _DNS_FAILURE_RCODES:
-                # Attribute DNS NXDOMAIN/SERVFAIL failures to the requesting client (dst_ip)
-                client_ip = dst_ip
-                client_ver = _infer_ip_version(client_ip)
-                client_act = self._get_or_create_source(client_ip, client_ver)
-                self._prune_deque_left(
-                    client_act.dns_failures, pkt_ts - self._cfg.dns_window
-                )
-                client_act.dns_failures.append((pkt_ts, domain, rcode, src_ip))
-                self._evaluate_dns(client_ip, client_act, pkt_ts)
+            self._record_dns_packet(
+                pkt=pkt,
+                pkt_ts=pkt_ts,
+                src_ip=src_ip,
+                dst_ip=dst_ip,
+                src_port=src_port,
+                dst_port=dst_port,
+                ip_version=ip_version,
+            )
             return
 
         # Non-standard UDP destination port scan detection

@@ -15,16 +15,24 @@ ConnectionTracker::ConnectionTracker(int fp_id, size_t max_connections)
 }
 
 Connection* ConnectionTracker::getOrCreateConnection(const FiveTuple& tuple) {
+    if (max_connections_ == 0) {
+        return nullptr;
+    }
+
     std::lock_guard<std::mutex> lock(mutex_);
     FiveTuple key = tuple.canonical();
     auto it = connections_.find(key);
     
     if (it != connections_.end()) {
-        return &it->second;
+        // O(1) LRU promotion to front (list iterators and Connection* remain valid)
+        if (it->second != lru_list_.begin()) {
+            lru_list_.splice(lru_list_.begin(), lru_list_, it->second);
+        }
+        return &it->second->conn;
     }
     
-    // Check if we need to evict old connections
-    if (connections_.size() >= max_connections_) {
+    // Check if we need to evict least-recently-used connections in O(1)
+    while (connections_.size() >= max_connections_) {
         evictOldest();
     }
     
@@ -35,19 +43,102 @@ Connection* ConnectionTracker::getOrCreateConnection(const FiveTuple& tuple) {
     conn.first_seen = std::chrono::steady_clock::now();
     conn.last_seen = conn.first_seen;
     
-    auto result = connections_.emplace(key, std::move(conn));
+    lru_list_.push_front(LRUEntry{key, std::move(conn)});
+    connections_.emplace(key, lru_list_.begin());
     total_seen_++;
     
-    return &result.first->second;
+    return &lru_list_.front().conn;
 }
 
 Connection* ConnectionTracker::getConnection(const FiveTuple& tuple) {
     std::lock_guard<std::mutex> lock(mutex_);
     auto it = connections_.find(tuple.canonical());
     if (it != connections_.end()) {
-        return &it->second;
+        return &it->second->conn;
     }
     return nullptr;
+}
+
+void ConnectionTracker::applyTCPStateLocked(Connection* conn, uint8_t tcp_flags) {
+    constexpr uint8_t SYN = 0x02;
+    constexpr uint8_t ACK = 0x10;
+    constexpr uint8_t FIN = 0x01;
+    constexpr uint8_t RST = 0x04;
+
+    if (tcp_flags & SYN) {
+        if (tcp_flags & ACK) {
+            conn->syn_ack_seen = true;
+        } else {
+            conn->syn_seen = true;
+        }
+    }
+
+    if (conn->syn_seen && conn->syn_ack_seen && (tcp_flags & ACK)) {
+        if (conn->state == ConnectionState::NEW) {
+            conn->state = ConnectionState::ESTABLISHED;
+        }
+    }
+
+    if (tcp_flags & FIN) {
+        conn->fin_seen = true;
+    }
+
+    if (tcp_flags & RST) {
+        conn->state = ConnectionState::CLOSED;
+    }
+
+    if (conn->fin_seen && (tcp_flags & ACK)) {
+        conn->state = ConnectionState::CLOSED;
+    }
+}
+
+ConnectionTracker::FlowStateSnapshot ConnectionTracker::updateConnectionAndTCPState(
+    Connection* conn,
+    const FiveTuple& tuple,
+    size_t packet_size,
+    bool is_tcp,
+    uint8_t tcp_flags) {
+    FlowStateSnapshot snapshot;
+    if (!conn) return snapshot;
+
+    std::lock_guard<std::mutex> lock(mutex_);
+    conn->last_seen = std::chrono::steady_clock::now();
+
+    const bool is_outbound = (tuple == conn->tuple);
+    if (is_outbound) {
+        conn->packets_out++;
+        conn->bytes_out += packet_size;
+    } else {
+        conn->packets_in++;
+        conn->bytes_in += packet_size;
+    }
+
+    if (is_tcp) {
+        applyTCPStateLocked(conn, tcp_flags);
+    }
+
+    snapshot.state = conn->state;
+    snapshot.app_type = conn->app_type;
+    snapshot.inspection_source = conn->inspection_source;
+    snapshot.sni = conn->sni;
+    return snapshot;
+}
+
+void ConnectionTracker::updateTCPState(Connection* conn, uint8_t tcp_flags) {
+    if (!conn) return;
+    std::lock_guard<std::mutex> lock(mutex_);
+    applyTCPStateLocked(conn, tcp_flags);
+}
+
+ConnectionTracker::FlowStateSnapshot ConnectionTracker::getFlowState(const Connection* conn) const {
+    FlowStateSnapshot snapshot;
+    if (!conn) return snapshot;
+    std::lock_guard<std::mutex> lock(mutex_);
+    snapshot.state = conn->state;
+    snapshot.app_type = conn->app_type;
+    snapshot.inspection_source = conn->inspection_source;
+    snapshot.sni = conn->sni;
+    return snapshot;
 }
 
 void ConnectionTracker::updateConnection(Connection* conn, size_t packet_size, bool is_outbound) {
@@ -99,7 +190,7 @@ void ConnectionTracker::closeConnection(const FiveTuple& tuple) {
     std::lock_guard<std::mutex> lock(mutex_);
     auto it = connections_.find(tuple.canonical());
     if (it != connections_.end()) {
-        it->second.state = ConnectionState::CLOSED;
+        it->second->conn.state = ConnectionState::CLOSED;
     }
 }
 
@@ -108,14 +199,15 @@ size_t ConnectionTracker::cleanupStale(std::chrono::seconds timeout) {
     auto now = std::chrono::steady_clock::now();
     size_t removed = 0;
     
-    for (auto it = connections_.begin(); it != connections_.end(); ) {
+    for (auto it = lru_list_.begin(); it != lru_list_.end(); ) {
         auto age = std::chrono::duration_cast<std::chrono::seconds>(
-            now - it->second.last_seen);
+            now - it->conn.last_seen);
         
         // Keep closed flows for a short grace period so trailing FIN/ACK packets and stats intervals observe them
         if (age > timeout ||
-            (it->second.state == ConnectionState::CLOSED && age > std::chrono::seconds(30))) {
-            it = connections_.erase(it);
+            (it->conn.state == ConnectionState::CLOSED && age > std::chrono::seconds(30))) {
+            connections_.erase(it->key);
+            it = lru_list_.erase(it);
             removed++;
         } else {
             ++it;
@@ -128,10 +220,10 @@ size_t ConnectionTracker::cleanupStale(std::chrono::seconds timeout) {
 std::vector<Connection> ConnectionTracker::getAllConnections() const {
     std::lock_guard<std::mutex> lock(mutex_);
     std::vector<Connection> result;
-    result.reserve(connections_.size());
+    result.reserve(lru_list_.size());
     
-    for (const auto& pair : connections_) {
-        result.push_back(pair.second);
+    for (const auto& entry : lru_list_) {
+        result.push_back(entry.conn);
     }
     
     return result;
@@ -155,27 +247,20 @@ ConnectionTracker::TrackerStats ConnectionTracker::getStats() const {
 void ConnectionTracker::clear() {
     std::lock_guard<std::mutex> lock(mutex_);
     connections_.clear();
+    lru_list_.clear();
 }
 
 void ConnectionTracker::forEach(std::function<void(const Connection&)> callback) const {
     std::lock_guard<std::mutex> lock(mutex_);
-    for (const auto& pair : connections_) {
-        callback(pair.second);
+    for (const auto& entry : lru_list_) {
+        callback(entry.conn);
     }
 }
 
 void ConnectionTracker::evictOldest() {
-    if (connections_.empty()) return;
-    
-    // Find oldest connection
-    auto oldest = connections_.begin();
-    for (auto it = connections_.begin(); it != connections_.end(); ++it) {
-        if (it->second.last_seen < oldest->second.last_seen) {
-            oldest = it;
-        }
-    }
-    
-    connections_.erase(oldest);
+    if (lru_list_.empty()) return;
+    connections_.erase(lru_list_.back().key);
+    lru_list_.pop_back();
 }
 
 // ============================================================================
@@ -195,6 +280,8 @@ void GlobalConnectionTable::registerTracker(int fp_id, ConnectionTracker* tracke
 
 GlobalConnectionTable::GlobalStats GlobalConnectionTable::getGlobalStats() const {
     std::shared_lock<std::shared_mutex> lock(mutex_);
+    static constexpr size_t MAX_TRACKED_DOMAINS = 2048;
+    static constexpr size_t MAX_EMITTED_TOP_DOMAINS = 200;
     
     GlobalStats stats;
     stats.total_active_connections = 0;
@@ -202,6 +289,8 @@ GlobalConnectionTable::GlobalStats GlobalConnectionTable::getGlobalStats() const
     
     std::unordered_map<std::string, size_t> domain_counts;
     std::unordered_map<std::string, DomainMetrics> domain_metrics_map;
+    domain_counts.reserve(256);
+    domain_metrics_map.reserve(256);
     
     for (const auto* tracker : trackers_) {
         if (!tracker) continue;
@@ -210,7 +299,7 @@ GlobalConnectionTable::GlobalStats GlobalConnectionTable::getGlobalStats() const
         stats.total_active_connections += tracker_stats.active_connections;
         stats.total_connections_seen += tracker_stats.total_connections_seen;
         
-        // Collect app distribution, protocol/IP-version flow counts, and domain metrics
+        // Collect app distribution, protocol/IP-version flow counts, and bounded domain metrics
         tracker->forEach([&](const Connection& conn) {
             uint64_t pkts = conn.packets_in + conn.packets_out;
             uint64_t bytes = conn.bytes_in + conn.bytes_out;
@@ -233,28 +322,30 @@ GlobalConnectionTable::GlobalStats GlobalConnectionTable::getGlobalStats() const
             app_m.bytes += bytes;
 
             if (!conn.sni.empty()) {
-                domain_counts[conn.sni]++;
-                auto& dom_m = domain_metrics_map[conn.sni];
-                dom_m.domain = conn.sni;
-                if (dom_m.app == AppType::UNKNOWN || conn.app_type != AppType::UNKNOWN) {
-                    dom_m.app = conn.app_type;
+                auto cnt_it = domain_counts.find(conn.sni);
+                if (cnt_it != domain_counts.end() || domain_counts.size() < MAX_TRACKED_DOMAINS) {
+                    domain_counts[conn.sni]++;
+                    auto& dom_m = domain_metrics_map[conn.sni];
+                    dom_m.domain = conn.sni;
+                    if (dom_m.app == AppType::UNKNOWN || conn.app_type != AppType::UNKNOWN) {
+                        dom_m.app = conn.app_type;
+                    }
+                    dom_m.flows++;
+                    dom_m.packets += pkts;
+                    dom_m.bytes += bytes;
                 }
-                dom_m.flows++;
-                dom_m.packets += pkts;
-                dom_m.bytes += bytes;
             }
         });
     }
     
-    // Get top domains
+    // Select top domains efficiently using partial_sort (capped at MAX_EMITTED_TOP_DOMAINS = 200)
     std::vector<std::pair<std::string, size_t>> domain_vec(
         domain_counts.begin(), domain_counts.end());
-    
-    std::sort(domain_vec.begin(), domain_vec.end(),
-              [](const auto& a, const auto& b) { return a.second > b.second; });
-    
-    // Take top 20
     size_t count = std::min(domain_vec.size(), static_cast<size_t>(20));
+    if (count > 0) {
+        std::partial_sort(domain_vec.begin(), domain_vec.begin() + count, domain_vec.end(),
+                          [](const auto& a, const auto& b) { return a.second > b.second; });
+    }
     stats.top_domains.assign(domain_vec.begin(), domain_vec.begin() + count);
 
     std::vector<DomainMetrics> dom_vec;
@@ -262,12 +353,14 @@ GlobalConnectionTable::GlobalStats GlobalConnectionTable::getGlobalStats() const
     for (auto& kv : domain_metrics_map) {
         dom_vec.push_back(std::move(kv.second));
     }
-    std::sort(dom_vec.begin(), dom_vec.end(),
-              [](const DomainMetrics& a, const DomainMetrics& b) {
-                  if (a.packets != b.packets) return a.packets > b.packets;
-                  return a.flows > b.flows;
-              });
-    size_t top_dom_count = std::min(dom_vec.size(), static_cast<size_t>(20));
+    size_t top_dom_count = std::min(dom_vec.size(), MAX_EMITTED_TOP_DOMAINS);
+    if (top_dom_count > 0) {
+        std::partial_sort(dom_vec.begin(), dom_vec.begin() + top_dom_count, dom_vec.end(),
+                          [](const DomainMetrics& a, const DomainMetrics& b) {
+                              if (a.packets != b.packets) return a.packets > b.packets;
+                              return a.flows > b.flows;
+                          });
+    }
     stats.top_domain_metrics.assign(dom_vec.begin(), dom_vec.begin() + top_dom_count);
     
     return stats;

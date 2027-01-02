@@ -30,7 +30,8 @@ void FastPathProcessor::start() {
     running_ = true;
     thread_ = std::thread(&FastPathProcessor::run, this);
     
-    std::cout << "[FP" << fp_id_ << "] Started\n";
+    std::lock_guard<std::mutex> log_lock(diagnosticStderrMutex());
+    std::cerr << "[FP" << fp_id_ << "] Started\n";
 }
 
 void FastPathProcessor::stop() {
@@ -43,7 +44,8 @@ void FastPathProcessor::stop() {
         thread_.join();
     }
     
-    std::cout << "[FP" << fp_id_ << "] Stopped (processed " 
+    std::lock_guard<std::mutex> log_lock(diagnosticStderrMutex());
+    std::cerr << "[FP" << fp_id_ << "] Stopped (processed " 
               << packets_processed_ << " packets)\n";
 }
 
@@ -88,27 +90,30 @@ PacketAction FastPathProcessor::processPacket(PacketJob& job) {
         return PacketAction::FORWARD;
     }
     
-    // Update connection stats using direction relative to first packet seen
-    bool is_outbound = (job.tuple == conn->tuple);
-    conn_tracker_.updateConnection(conn, job.data.size(), is_outbound);
-    
-    // Update TCP state if applicable
-    if (job.tuple.protocol == 6) {  // TCP
-        updateTCPState(conn, job.tcp_flags);
-    }
+    // Update connection stats and TCP state atomically under ConnectionTracker::mutex_
+    ConnectionTracker::FlowStateSnapshot flow_state =
+        conn_tracker_.updateConnectionAndTCPState(
+            conn,
+            job.tuple,
+            job.data.size(),
+            job.tuple.protocol == 6,
+            job.tcp_flags
+        );
     
     // If connection is already blocked, drop immediately
-    if (conn->state == ConnectionState::BLOCKED) {
-        job.app_type = conn->app_type;
-        job.sni = conn->sni;
-        job.inspection_source = conn->inspection_source;
+    if (flow_state.state == ConnectionState::BLOCKED) {
+        job.app_type = flow_state.app_type;
+        job.sni = flow_state.sni;
+        job.inspection_source = flow_state.inspection_source;
         return PacketAction::DROP;
     }
     
     // Inspect payload if unclassified, OR if classified only via HTTP/HTTPS port fallback without SNI/Host
     const bool needs_deep_inspection =
-        (conn->state != ConnectionState::CLASSIFIED) ||
-        (conn->sni.empty() && (conn->app_type == AppType::HTTP || conn->app_type == AppType::HTTPS));
+        (flow_state.state != ConnectionState::CLASSIFIED) ||
+        (flow_state.sni.empty() &&
+         (flow_state.app_type == AppType::HTTP || flow_state.app_type == AppType::HTTPS));
+    bool inspected = false;
     // Always extract per-packet DNS query/response metadata on port 53 traffic
     if ((job.tuple.dst_port == 53 || job.tuple.src_port == 53) &&
         job.payload_length >= 12 &&
@@ -129,27 +134,35 @@ PacketAction FastPathProcessor::processPacket(PacketJob& job) {
             job.dns_qr = dns_info->qr;
             job.dns_rcode = dns_info->rcode;
             job.dns_qtype = dns_info->qtype;
-            if (conn->state != ConnectionState::CLASSIFIED) {
+            if (flow_state.state != ConnectionState::CLASSIFIED) {
                 conn_tracker_.classifyConnection(
                     conn, AppType::DNS, dns_info->domain, InspectionSource::DNS_QUERY);
+                inspected = true;
             }
             job.sni = dns_info->domain;
         }
     } else if (needs_deep_inspection && job.payload_length > 0) {
-        inspectPayload(job, conn);
+        inspectPayload(job, conn, flow_state.state);
+        inspected = true;
     }
 
-    job.app_type = conn->app_type;
-    if (job.sni.empty()) {
-        job.sni = conn->sni;
+    if (inspected) {
+        flow_state = conn_tracker_.getFlowState(conn);
     }
-    job.inspection_source = conn->inspection_source;
+
+    job.app_type = flow_state.app_type;
+    if (job.sni.empty()) {
+        job.sni = flow_state.sni;
+    }
+    job.inspection_source = flow_state.inspection_source;
     
     // Check rules (even for classified connections, as rules might change)
-    return checkRules(job, conn);
+    return checkRules(job, conn, flow_state);
 }
 
-void FastPathProcessor::inspectPayload(PacketJob& job, Connection* conn) {
+void FastPathProcessor::inspectPayload(PacketJob& job,
+                                       Connection* conn,
+                                       ConnectionState current_state) {
     if (job.payload_length == 0 || job.payload_offset >= job.data.size()) {
         return;
     }
@@ -165,7 +178,7 @@ void FastPathProcessor::inspectPayload(PacketJob& job, Connection* conn) {
     }
     
     // Basic port-based classification as fallback (only if not yet classified)
-    if (conn->state != ConnectionState::CLASSIFIED) {
+    if (current_state != ConnectionState::CLASSIFIED) {
         if (job.tuple.dst_port == 80 || job.tuple.src_port == 80) {
             conn_tracker_.classifyConnection(
                 conn, AppType::HTTP, "", InspectionSource::PORT_FALLBACK);
@@ -234,7 +247,10 @@ bool FastPathProcessor::tryExtractHTTPHost(const PacketJob& job, Connection* con
     return false;
 }
 
-PacketAction FastPathProcessor::checkRules(const PacketJob& job, Connection* conn) {
+PacketAction FastPathProcessor::checkRules(
+    const PacketJob& job,
+    Connection* conn,
+    const ConnectionTracker::FlowStateSnapshot& flow_state) {
     if (!rule_manager_) {
         return PacketAction::FORWARD;
     }
@@ -242,12 +258,12 @@ PacketAction FastPathProcessor::checkRules(const PacketJob& job, Connection* con
     // Extract IPv4 source IP when applicable (RuleManager IP rules are IPv4)
     uint32_t src_ip = (job.tuple.src_ip.version == 4) ? job.tuple.src_ip.toIPv4() : 0;
     
-    // Check blocking rules
+    // Check blocking rules using thread-safe flow snapshot
     auto block_reason = rule_manager_->shouldBlock(
         src_ip,
         job.tuple.dst_port,
-        conn->app_type,
-        conn->sni
+        flow_state.app_type,
+        flow_state.sni
     );
     
     if (block_reason) {
@@ -270,7 +286,10 @@ PacketAction FastPathProcessor::checkRules(const PacketJob& job, Connection* con
                 break;
         }
         
-        std::cout << ss.str() << std::endl;
+        {
+            std::lock_guard<std::mutex> log_lock(diagnosticStderrMutex());
+            std::cerr << ss.str() << std::endl;
+        }
         
         // Mark connection as blocked
         conn_tracker_.blockConnection(conn);
@@ -282,36 +301,7 @@ PacketAction FastPathProcessor::checkRules(const PacketJob& job, Connection* con
 }
 
 void FastPathProcessor::updateTCPState(Connection* conn, uint8_t tcp_flags) {
-    constexpr uint8_t SYN = 0x02;
-    constexpr uint8_t ACK = 0x10;
-    constexpr uint8_t FIN = 0x01;
-    constexpr uint8_t RST = 0x04;
-    
-    if (tcp_flags & SYN) {
-        if (tcp_flags & ACK) {
-            conn->syn_ack_seen = true;
-        } else {
-            conn->syn_seen = true;
-        }
-    }
-    
-    if (conn->syn_seen && conn->syn_ack_seen && (tcp_flags & ACK)) {
-        if (conn->state == ConnectionState::NEW) {
-            conn->state = ConnectionState::ESTABLISHED;
-        }
-    }
-    
-    if (tcp_flags & FIN) {
-        conn->fin_seen = true;
-    }
-    
-    if (tcp_flags & RST) {
-        conn->state = ConnectionState::CLOSED;
-    }
-    
-    if (conn->fin_seen && (tcp_flags & ACK)) {
-        conn->state = ConnectionState::CLOSED;
-    }
+    conn_tracker_.updateTCPState(conn, tcp_flags);
 }
 
 FastPathProcessor::FPStats FastPathProcessor::getStats() const {
@@ -339,7 +329,8 @@ FPManager::FPManager(int num_fps,
         fps_.push_back(std::move(fp));
     }
     
-    std::cout << "[FPManager] Created " << num_fps << " fast path processors\n";
+    std::lock_guard<std::mutex> log_lock(diagnosticStderrMutex());
+    std::cerr << "[FPManager] Created " << num_fps << " fast path processors\n";
 }
 
 FPManager::~FPManager() {

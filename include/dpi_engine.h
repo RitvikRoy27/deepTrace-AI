@@ -15,6 +15,7 @@
 #include <fstream>
 #include <istream>
 #include <mutex>
+#include <chrono>
 #include <unordered_map>
 
 namespace DPI {
@@ -169,6 +170,13 @@ private:
     std::ofstream output_file_;
     std::mutex output_mutex_;
     mutable std::mutex json_mutex_;
+    mutable std::string json_out_buffer_;
+    mutable size_t json_buffered_lines_ = 0;
+    mutable std::chrono::steady_clock::time_point last_json_flush_{std::chrono::steady_clock::now()};
+    static constexpr size_t JSON_FLUSH_BATCH_PACKETS = 32;
+    static constexpr size_t JSON_FLUSH_BUFFER_BYTES = 16384;
+    static constexpr std::chrono::milliseconds JSON_FLUSH_MAX_INTERVAL{50};
+    static constexpr size_t MAX_EMITTED_TOP_DOMAINS = 200;
     
     // Statistics
     DPIStats stats_;
@@ -217,6 +225,9 @@ private:
                              const PacketAnalyzer::RawPacket& raw,
                              const PacketAnalyzer::ParsedPacket& parsed);
     void emitJsonStats() const;
+    void appendJsonLineLocked(const std::string& line, bool force_flush) const;
+    void flushJsonOutput() const;
+    void flushJsonIfDue() const;
     
     // Convert ParsedPacket to PacketJob
     PacketJob createPacketJob(const PacketAnalyzer::RawPacket& raw,

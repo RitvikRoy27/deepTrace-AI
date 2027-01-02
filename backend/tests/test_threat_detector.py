@@ -509,6 +509,114 @@ class ThreatDetectorTests(unittest.TestCase):
 
         anyio.run(run_api)
 
+    def test_18_reader_exception_resilience_continues_processing(self) -> None:
+        import io
+        from unittest.mock import MagicMock
+        from app.services.monitor_service import LiveMonitorManager
+
+        mgr = LiveMonitorManager()
+        # Line 1: invalid size triggers ValueError inside _ingest_dpi_event_locked
+        # Lines 2-27: valid TCP SYN scan packets that MUST still be ingested & detected
+        lines = [
+            json.dumps(
+                {
+                    "type": "packet",
+                    "id": 1,
+                    "ts_sec": 1700003000,
+                    "ts_usec": 0,
+                    "protocol": "TCP",
+                    "src_ip": "10.0.0.10",
+                    "dst_ip": "10.0.0.20",
+                    "src_port": 50000,
+                    "dst_port": 443,
+                    "size": "not-an-int",
+                }
+            )
+        ]
+        for idx in range(25):
+            lines.append(
+                json.dumps(
+                    {
+                        "type": "packet",
+                        "id": idx + 2,
+                        "ts_sec": 1700003001,
+                        "ts_usec": idx * 1000,
+                        "ip_version": 4,
+                        "protocol": "TCP",
+                        "tcp_flags": "SYN",
+                        "src_ip": "10.0.0.91",
+                        "dst_ip": "10.0.0.200",
+                        "src_port": 41000 + idx,
+                        "dst_port": 1000 + idx,
+                        "size": 60,
+                    }
+                )
+            )
+        fake_proc = MagicMock()
+        fake_proc.stdout = io.StringIO("\n".join(lines) + "\n")
+        fake_proc.wait.return_value = 0
+
+        mgr._read_dpi_stdout(fake_proc)
+
+        self.assertGreaterEqual(mgr._ingest_errors, 1)
+        self.assertTrue(any("[ndjson_ingest]" in line for line in mgr._stderr_lines))
+        self.assertEqual(mgr.get_stats()["total_packets"], 25)
+        summary = mgr.get_threat_summary()
+        self.assertEqual(summary["active_alerts"], 1)
+        self.assertEqual(summary["by_category"]["PORT_SCAN"], 1)
+
+    def test_19_tcp_dns_detection_and_syn_safety_with_cpp_pipeline(self) -> None:
+        # Build real Ethernet + IPv4 + TCP port 53 frames carrying 2-byte length-prefixed DNS
+        def eth(payload: bytes) -> bytes:
+            return b"\xaa\xbb\xcc\xdd\xee\xff\x00\x11\x22\x33\x44\x55\x08\x00" + payload
+
+        def ip4(src: bytes, dst: bytes, tcp_seg: bytes) -> bytes:
+            hdr = struct.pack("!BBHHHBBH4s4s", 0x45, 0, 20 + len(tcp_seg), 1, 0, 64, 6, 0, src, dst)
+            return eth(hdr + tcp_seg)
+
+        def tcp_seg(sp: int, dp: int, fl: int, payload: bytes = b"") -> bytes:
+            return struct.pack("!HHIIBBHHH", sp, dp, 100, 1, 0x50, fl, 65535, 0, 0) + payload
+
+        def dns_tcp_msg(dom: str, qr: int, rcode: int) -> bytes:
+            flags = (0x8000 if qr else 0x0000) | 0x0100 | (rcode & 0x0F)
+            qn = b"".join(bytes([len(p)]) + p.encode("ascii") for p in dom.split(".")) + b"\x00"
+            body = struct.pack("!HHHHHH", 0x4444, flags, 1, 0, 0, 0) + qn + struct.pack("!HH", 1, 1)
+            return struct.pack("!H", len(body)) + body
+
+        c4 = bytes([10, 0, 5, 10])
+        dns4 = bytes([8, 8, 8, 8])
+        t0 = 1700004000
+        frames: List[bytes] = []
+        # 20 raw TCP SYN packets on port 53 without DNS payload must NOT trigger SUSPICIOUS_DNS
+        for i in range(20):
+            frames.append(ip4(c4, dns4, tcp_seg(51000 + i, 53, 0x02)))
+        # 18 real TCP port-53 NXDOMAIN responses from resolver -> client
+        for i in range(18):
+            dom = f"tcp-nx-{i}.invalid"
+            frames.append(ip4(c4, dns4, tcp_seg(52000 + i, 53, 0x18, dns_tcp_msg(dom, 0, 0))))
+            frames.append(ip4(dns4, c4, tcp_seg(53, 52000 + i, 0x18, dns_tcp_msg(dom, 1, 3))))
+
+        out = bytearray(struct.pack("<IHHIIII", 0xA1B2C3D4, 2, 4, 0, 0, 65535, 1))
+        for idx, fr in enumerate(frames):
+            out.extend(struct.pack("<IIII", t0 + idx // 10, (idx % 10) * 1000, len(fr), len(fr)))
+            out.extend(fr)
+
+        events = _run_cpp_ndjson(bytes(out))
+        det = ThreatDetector()
+        for ev in events:
+            if ev.get("type") == "packet":
+                det.observe_packet(ev)
+
+        summary = det.get_summary(status={})
+        self.assertTrue(summary["dns_response_telemetry_available"])
+        self.assertEqual(summary["active_alerts"], 1)
+        alert = det.get_alerts()["alerts"][0]
+        self.assertEqual(alert["category"], "SUSPICIOUS_DNS")
+        self.assertEqual(alert["src_ip"], "10.0.5.10")
+        # Exactly the 18 real TCP DNS queries should be counted (not the 20 raw SYN handshakes)
+        self.assertEqual(alert["evidence"]["dns_queries"], 18)
+        self.assertEqual(alert["evidence"]["nxdomain_count"], 18)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -38,6 +38,11 @@ DPIEngine::~DPIEngine() {
 }
 
 bool DPIEngine::initialize() {
+    if (config_.num_load_balancers < 1 || config_.fps_per_lb < 1) {
+        std::cerr << "[DPIEngine] Error: Load balancers and FPs per LB must both be >= 1\n";
+        return false;
+    }
+
     // Create rule manager
     rule_manager_ = std::make_unique<RuleManager>();
     
@@ -114,6 +119,10 @@ void DPIEngine::stop() {
     if (output_thread_.joinable()) {
         output_thread_.join();
     }
+
+    if (config_.json_stream) {
+        flushJsonOutput();
+    }
     
     if (!config_.json_stream) {
         std::cout << "[DPIEngine] All threads stopped\n";
@@ -126,8 +135,29 @@ void DPIEngine::waitForCompletion() {
         reader_thread_.join();
     }
     
-    // Wait a bit for queues to drain
-    std::this_thread::sleep_for(std::chrono::milliseconds(500));
+    // Drain queued flow packets cleanly unless early stop was requested
+    const uint64_t expected_flow_pkts =
+        stats_.tcp_packets.load() + stats_.udp_packets.load();
+    const auto drain_start = std::chrono::steady_clock::now();
+    while (!stop_requested_ && fp_manager_) {
+        if (fp_manager_->getAggregatedStats().total_processed >= expected_flow_pkts) {
+            break;
+        }
+        if (std::chrono::steady_clock::now() - drain_start > std::chrono::seconds(15)) {
+            break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+
+    if (output_file_.is_open()) {
+        const auto out_start = std::chrono::steady_clock::now();
+        while (!stop_requested_ && !output_queue_.empty()) {
+            if (std::chrono::steady_clock::now() - out_start > std::chrono::seconds(5)) {
+                break;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+    }
     
     // Signal completion
     processing_complete_ = true;
@@ -294,9 +324,12 @@ bool DPIEngine::processStream(std::istream& input_stream,
     if (stats_interval_seconds > 0) {
         auto last_print = std::chrono::steady_clock::now();
         while (!processing_complete_ && !stop_requested_) {
-            std::this_thread::sleep_for(std::chrono::milliseconds(200));
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));
             if (processing_complete_ || stop_requested_) {
                 break;
+            }
+            if (config_.json_stream) {
+                flushJsonIfDue();
             }
             auto now = std::chrono::steady_clock::now();
             auto elapsed = std::chrono::duration_cast<std::chrono::seconds>(now - last_print);
@@ -312,7 +345,6 @@ bool DPIEngine::processStream(std::istream& input_stream,
     }
 
     waitForCompletion();
-    std::this_thread::sleep_for(std::chrono::milliseconds(200));
     stop();
 
     if (output_file_.is_open()) {
@@ -321,6 +353,7 @@ bool DPIEngine::processStream(std::istream& input_stream,
 
     if (config_.json_stream) {
         emitJsonStats();
+        flushJsonOutput();
     } else {
         std::cout << generateReport();
         std::cout << fp_manager_->generateClassificationReport();
@@ -706,6 +739,58 @@ std::string escapeJson(const std::string& input) {
 
 } // namespace
 
+void DPIEngine::appendJsonLineLocked(const std::string& line, bool force_flush) const {
+    if (!json_out_buffer_.empty() &&
+        json_out_buffer_.size() + line.size() > JSON_FLUSH_BUFFER_BYTES) {
+        std::cout.write(json_out_buffer_.data(), static_cast<std::streamsize>(json_out_buffer_.size()));
+        std::cout.flush();
+        json_out_buffer_.clear();
+        json_buffered_lines_ = 0;
+        last_json_flush_ = std::chrono::steady_clock::now();
+    }
+
+    json_out_buffer_.append(line);
+    json_buffered_lines_++;
+
+    const auto now = std::chrono::steady_clock::now();
+    if (force_flush ||
+        json_buffered_lines_ >= JSON_FLUSH_BATCH_PACKETS ||
+        json_out_buffer_.size() >= JSON_FLUSH_BUFFER_BYTES ||
+        (now - last_json_flush_) >= JSON_FLUSH_MAX_INTERVAL) {
+        std::cout.write(json_out_buffer_.data(), static_cast<std::streamsize>(json_out_buffer_.size()));
+        std::cout.flush();
+        json_out_buffer_.clear();
+        json_buffered_lines_ = 0;
+        last_json_flush_ = now;
+    }
+}
+
+void DPIEngine::flushJsonOutput() const {
+    std::lock_guard<std::mutex> lock(json_mutex_);
+    if (!json_out_buffer_.empty()) {
+        std::cout.write(json_out_buffer_.data(), static_cast<std::streamsize>(json_out_buffer_.size()));
+        std::cout.flush();
+        json_out_buffer_.clear();
+        json_buffered_lines_ = 0;
+        last_json_flush_ = std::chrono::steady_clock::now();
+    }
+}
+
+void DPIEngine::flushJsonIfDue() const {
+    std::lock_guard<std::mutex> lock(json_mutex_);
+    if (json_buffered_lines_ == 0) {
+        return;
+    }
+    const auto now = std::chrono::steady_clock::now();
+    if ((now - last_json_flush_) >= JSON_FLUSH_MAX_INTERVAL) {
+        std::cout.write(json_out_buffer_.data(), static_cast<std::streamsize>(json_out_buffer_.size()));
+        std::cout.flush();
+        json_out_buffer_.clear();
+        json_buffered_lines_ = 0;
+        last_json_flush_ = now;
+    }
+}
+
 void DPIEngine::emitJsonPacket(const PacketJob& job, PacketAction action) {
     const uint8_t ip_ver = job.tuple.src_ip.version;
     std::string proto = "OTHER";
@@ -723,32 +808,35 @@ void DPIEngine::emitJsonPacket(const PacketJob& job, PacketAction action) {
                       ? PacketAnalyzer::PacketParser::tcpFlagsToString(job.tcp_flags)
                       : "";
 
-    std::lock_guard<std::mutex> lock(json_mutex_);
-    std::cout << "{\"type\":\"packet\""
-              << ",\"id\":" << job.packet_id
-              << ",\"ts_sec\":" << job.ts_sec
-              << ",\"ts_usec\":" << job.ts_usec
-              << ",\"ip_version\":" << static_cast<int>(ip_ver)
-              << ",\"src_ip\":\"" << escapeJson(job.tuple.src_ip.toString()) << "\""
-              << ",\"dst_ip\":\"" << escapeJson(job.tuple.dst_ip.toString()) << "\""
-              << ",\"src_port\":" << job.tuple.src_port
-              << ",\"dst_port\":" << job.tuple.dst_port
-              << ",\"protocol\":\"" << proto << "\""
-              << ",\"tcp_flags\":\"" << escapeJson(flags) << "\""
-              << ",\"size\":" << job.data.size()
-              << ",\"payload_len\":" << job.payload_length
-              << ",\"action\":\"" << act << "\""
-              << ",\"app\":\"" << escapeJson(appTypeToString(job.app_type)) << "\""
-              << ",\"sni\":\"" << escapeJson(job.sni) << "\""
-              << ",\"inspection_source\":\"" << inspectionSourceToString(job.inspection_source) << "\"";
+    std::ostringstream ss;
+    ss << "{\"type\":\"packet\""
+       << ",\"id\":" << job.packet_id
+       << ",\"ts_sec\":" << job.ts_sec
+       << ",\"ts_usec\":" << job.ts_usec
+       << ",\"ip_version\":" << static_cast<int>(ip_ver)
+       << ",\"src_ip\":\"" << escapeJson(job.tuple.src_ip.toString()) << "\""
+       << ",\"dst_ip\":\"" << escapeJson(job.tuple.dst_ip.toString()) << "\""
+       << ",\"src_port\":" << job.tuple.src_port
+       << ",\"dst_port\":" << job.tuple.dst_port
+       << ",\"protocol\":\"" << proto << "\""
+       << ",\"tcp_flags\":\"" << escapeJson(flags) << "\""
+       << ",\"size\":" << job.data.size()
+       << ",\"payload_len\":" << job.payload_length
+       << ",\"action\":\"" << act << "\""
+       << ",\"app\":\"" << escapeJson(appTypeToString(job.app_type)) << "\""
+       << ",\"sni\":\"" << escapeJson(job.sni) << "\""
+       << ",\"inspection_source\":\"" << inspectionSourceToString(job.inspection_source) << "\"";
 
     if (job.has_dns) {
-        std::cout << ",\"dns_qr\":" << static_cast<int>(job.dns_qr)
-                  << ",\"dns_rcode\":" << static_cast<int>(job.dns_rcode)
-                  << ",\"dns_qtype\":" << job.dns_qtype;
+        ss << ",\"dns_qr\":" << static_cast<int>(job.dns_qr)
+           << ",\"dns_rcode\":" << static_cast<int>(job.dns_rcode)
+           << ",\"dns_qtype\":" << job.dns_qtype;
     }
 
-    std::cout << "}\n" << std::flush;
+    ss << "}\n";
+
+    std::lock_guard<std::mutex> lock(json_mutex_);
+    appendJsonLineLocked(ss.str(), false);
 }
 
 void DPIEngine::emitJsonOtherPacket(uint32_t packet_id,
@@ -789,50 +877,53 @@ void DPIEngine::emitJsonOtherPacket(uint32_t packet_id,
         unsupported = true;
     }
 
-    std::lock_guard<std::mutex> lock(json_mutex_);
-    std::cout << "{\"type\":\"packet\""
-              << ",\"id\":" << packet_id
-              << ",\"ts_sec\":" << raw.header.ts_sec
-              << ",\"ts_usec\":" << raw.header.ts_usec
-              << ",\"ip_version\":" << ip_ver
-              << ",\"src_ip\":\"" << escapeJson(src) << "\""
-              << ",\"dst_ip\":\"" << escapeJson(dst) << "\""
-              << ",\"src_port\":0"
-              << ",\"dst_port\":0"
-              << ",\"protocol\":\"" << escapeJson(proto) << "\""
-              << ",\"tcp_flags\":\"\""
-              << ",\"size\":" << raw.data.size()
-              << ",\"payload_len\":" << parsed.payload_length
-              << ",\"action\":\"FORWARD\""
-              << ",\"app\":\"" << escapeJson(app) << "\""
-              << ",\"sni\":\"\""
-              << ",\"inspection_source\":\"" << insp << "\""
-              << ",\"ether_type\":\"" << eth_hex.str() << "\""
-              << ",\"ether_type_name\":\"" << escapeJson(eth_name) << "\"";
+    std::ostringstream ss;
+    ss << "{\"type\":\"packet\""
+       << ",\"id\":" << packet_id
+       << ",\"ts_sec\":" << raw.header.ts_sec
+       << ",\"ts_usec\":" << raw.header.ts_usec
+       << ",\"ip_version\":" << ip_ver
+       << ",\"src_ip\":\"" << escapeJson(src) << "\""
+       << ",\"dst_ip\":\"" << escapeJson(dst) << "\""
+       << ",\"src_port\":0"
+       << ",\"dst_port\":0"
+       << ",\"protocol\":\"" << escapeJson(proto) << "\""
+       << ",\"tcp_flags\":\"\""
+       << ",\"size\":" << raw.data.size()
+       << ",\"payload_len\":" << parsed.payload_length
+       << ",\"action\":\"FORWARD\""
+       << ",\"app\":\"" << escapeJson(app) << "\""
+       << ",\"sni\":\"\""
+       << ",\"inspection_source\":\"" << insp << "\""
+       << ",\"ether_type\":\"" << eth_hex.str() << "\""
+       << ",\"ether_type_name\":\"" << escapeJson(eth_name) << "\"";
 
     if (parsed.has_icmp) {
-        std::cout << ",\"icmp_type\":" << static_cast<int>(parsed.icmp_type)
-                  << ",\"icmp_code\":" << static_cast<int>(parsed.icmp_code);
+        ss << ",\"icmp_type\":" << static_cast<int>(parsed.icmp_type)
+           << ",\"icmp_code\":" << static_cast<int>(parsed.icmp_code);
         if (parsed.icmp_has_id_seq) {
-            std::cout << ",\"icmp_id\":" << parsed.icmp_id
-                      << ",\"icmp_seq\":" << parsed.icmp_seq;
+            ss << ",\"icmp_id\":" << parsed.icmp_id
+               << ",\"icmp_seq\":" << parsed.icmp_seq;
         }
     } else if (parsed.has_arp) {
         std::string arp_op = (parsed.arp_opcode == 1) ? "request"
                            : (parsed.arp_opcode == 2) ? "reply"
                            : "other";
-        std::cout << ",\"arp_opcode\":" << parsed.arp_opcode
-                  << ",\"arp_op\":\"" << arp_op << "\""
-                  << ",\"sender_mac\":\"" << escapeJson(parsed.arp_sender_mac.empty() ? parsed.src_mac : parsed.arp_sender_mac) << "\""
-                  << ",\"sender_ip\":\"" << escapeJson(parsed.arp_sender_ip) << "\""
-                  << ",\"target_mac\":\"" << escapeJson(parsed.arp_target_mac.empty() ? parsed.dest_mac : parsed.arp_target_mac) << "\""
-                  << ",\"target_ip\":\"" << escapeJson(parsed.arp_target_ip) << "\"";
+        ss << ",\"arp_opcode\":" << parsed.arp_opcode
+           << ",\"arp_op\":\"" << arp_op << "\""
+           << ",\"sender_mac\":\"" << escapeJson(parsed.arp_sender_mac.empty() ? parsed.src_mac : parsed.arp_sender_mac) << "\""
+           << ",\"sender_ip\":\"" << escapeJson(parsed.arp_sender_ip) << "\""
+           << ",\"target_mac\":\"" << escapeJson(parsed.arp_target_mac.empty() ? parsed.dest_mac : parsed.arp_target_mac) << "\""
+           << ",\"target_ip\":\"" << escapeJson(parsed.arp_target_ip) << "\"";
     }
     if (unsupported) {
-        std::cout << ",\"unsupported\":true";
+        ss << ",\"unsupported\":true";
     }
 
-    std::cout << "}\n" << std::flush;
+    ss << "}\n";
+
+    std::lock_guard<std::mutex> lock(json_mutex_);
+    appendJsonLineLocked(ss.str(), false);
 }
 
 void DPIEngine::emitJsonStats() const {
@@ -883,46 +974,47 @@ void DPIEngine::emitJsonStats() const {
     const uint64_t other_eth_pkts = stats_.other_ethertype_packets.load();
     const uint64_t other_eth_bytes = stats_.other_ethertype_bytes.load();
 
-    std::lock_guard<std::mutex> lock(json_mutex_);
-    std::cout << "{\"type\":\"stats\""
-              << ",\"total_packets\":" << stats_.total_packets.load()
-              << ",\"total_bytes\":" << stats_.total_bytes.load()
-              << ",\"tcp_packets\":" << stats_.tcp_packets.load()
-              << ",\"udp_packets\":" << stats_.udp_packets.load()
-              << ",\"other_packets\":" << stats_.other_packets.load()
-              << ",\"forwarded_packets\":" << stats_.forwarded_packets.load()
-              << ",\"dropped_packets\":" << stats_.dropped_packets.load()
-              << ",\"active_connections\":" << active_conns
-              << ",\"total_flows_seen\":" << total_flows_seen
-              << ",\"protocol_stats\":{"
-              << "\"ip_versions\":{"
-              << "\"ipv4\":{\"packets\":" << stats_.ipv4_packets.load() << ",\"bytes\":" << stats_.ipv4_bytes.load() << "},"
-              << "\"ipv6\":{\"packets\":" << stats_.ipv6_packets.load() << ",\"bytes\":" << stats_.ipv6_bytes.load() << "},"
-              << "\"non_ip\":{\"packets\":" << (arp_pkts + other_eth_pkts) << ",\"bytes\":" << (arp_bytes + other_eth_bytes) << "}"
-              << "},"
-              << "\"protocols\":{"
-              << "\"tcp\":{\"packets\":" << stats_.tcp_packets.load() << ",\"bytes\":" << stats_.tcp_bytes.load() << "},"
-              << "\"udp\":{\"packets\":" << stats_.udp_packets.load() << ",\"bytes\":" << stats_.udp_bytes.load() << "},"
-              << "\"icmp\":{\"packets\":" << stats_.icmp_packets.load() << ",\"bytes\":" << stats_.icmp_bytes.load() << "},"
-              << "\"icmpv6\":{\"packets\":" << stats_.icmpv6_packets.load() << ",\"bytes\":" << stats_.icmpv6_bytes.load() << "},"
-              << "\"arp\":{\"packets\":" << arp_pkts << ",\"bytes\":" << arp_bytes
-              << ",\"requests\":" << stats_.arp_requests.load()
-              << ",\"replies\":" << stats_.arp_replies.load() << "},"
-              << "\"other_ethertype\":{\"packets\":" << other_eth_pkts << ",\"bytes\":" << other_eth_bytes << "},"
-              << "\"unsupported\":{\"packets\":" << stats_.unsupported_packets.load() << ",\"bytes\":" << stats_.unsupported_bytes.load() << "}"
-              << "},"
-              << "\"flows\":{"
-              << "\"ipv4_flows\":" << ipv4_flows
-              << ",\"ipv6_flows\":" << ipv6_flows
-              << ",\"tcp_flows\":" << tcp_flows
-              << ",\"udp_flows\":" << udp_flows
-              << ",\"active_flows\":" << active_conns
-              << ",\"total_flows_seen\":" << total_flows_seen
-              << "},"
-              << "\"ethertypes\":[";
+    std::ostringstream ss;
+    ss << "{\"type\":\"stats\""
+       << ",\"total_packets\":" << stats_.total_packets.load()
+       << ",\"total_bytes\":" << stats_.total_bytes.load()
+       << ",\"tcp_packets\":" << stats_.tcp_packets.load()
+       << ",\"udp_packets\":" << stats_.udp_packets.load()
+       << ",\"other_packets\":" << stats_.other_packets.load()
+       << ",\"forwarded_packets\":" << stats_.forwarded_packets.load()
+       << ",\"dropped_packets\":" << stats_.dropped_packets.load()
+       << ",\"active_connections\":" << active_conns
+       << ",\"total_flows_seen\":" << total_flows_seen
+       << ",\"protocol_stats\":{"
+       << "\"ip_versions\":{"
+       << "\"ipv4\":{\"packets\":" << stats_.ipv4_packets.load() << ",\"bytes\":" << stats_.ipv4_bytes.load() << "},"
+       << "\"ipv6\":{\"packets\":" << stats_.ipv6_packets.load() << ",\"bytes\":" << stats_.ipv6_bytes.load() << "},"
+       << "\"non_ip\":{\"packets\":" << (arp_pkts + other_eth_pkts) << ",\"bytes\":" << (arp_bytes + other_eth_bytes) << "}"
+       << "},"
+       << "\"protocols\":{"
+       << "\"tcp\":{\"packets\":" << stats_.tcp_packets.load() << ",\"bytes\":" << stats_.tcp_bytes.load() << "},"
+       << "\"udp\":{\"packets\":" << stats_.udp_packets.load() << ",\"bytes\":" << stats_.udp_bytes.load() << "},"
+       << "\"icmp\":{\"packets\":" << stats_.icmp_packets.load() << ",\"bytes\":" << stats_.icmp_bytes.load() << "},"
+       << "\"icmpv6\":{\"packets\":" << stats_.icmpv6_packets.load() << ",\"bytes\":" << stats_.icmpv6_bytes.load() << "},"
+       << "\"arp\":{\"packets\":" << arp_pkts << ",\"bytes\":" << arp_bytes
+       << ",\"requests\":" << stats_.arp_requests.load()
+       << ",\"replies\":" << stats_.arp_replies.load() << "},"
+       << "\"other_ethertype\":{\"packets\":" << other_eth_pkts << ",\"bytes\":" << other_eth_bytes << "},"
+       << "\"unsupported\":{\"packets\":" << stats_.unsupported_packets.load() << ",\"bytes\":" << stats_.unsupported_bytes.load() << "}"
+       << "},"
+       << "\"flows\":{"
+       << "\"ipv4_flows\":" << ipv4_flows
+       << ",\"ipv6_flows\":" << ipv6_flows
+       << ",\"tcp_flows\":" << tcp_flows
+       << ",\"udp_flows\":" << udp_flows
+       << ",\"active_flows\":" << active_conns
+       << ",\"total_flows_seen\":" << total_flows_seen
+       << "},"
+       << "\"ethertypes\":[";
 
-    for (size_t i = 0; i < ethertypes.size(); i++) {
-        if (i > 0) std::cout << ",";
+    const size_t et_cap = std::min(ethertypes.size(), MAX_PROTO_BUCKETS);
+    for (size_t i = 0; i < et_cap; i++) {
+        if (i > 0) ss << ",";
         uint16_t et = ethertypes[i].first;
         std::ostringstream hex_et;
         hex_et << "0x" << std::hex << std::setfill('0') << std::setw(4) << et;
@@ -932,43 +1024,48 @@ void DPIEngine::emitJsonStats() const {
         std::string et_name = (et == 0xFFFF && ethertypes.size() >= MAX_PROTO_BUCKETS)
                             ? "Overflow EtherTypes"
                             : PacketAnalyzer::PacketParser::etherTypeToString(et);
-        std::cout << "{\"ether_type\":\"" << hex_et.str() << "\""
-                  << ",\"name\":\"" << escapeJson(et_name) << "\""
-                  << ",\"packets\":" << ethertypes[i].second.packets
-                  << ",\"bytes\":" << ethertypes[i].second.bytes
-                  << ",\"supported\":" << (is_supported ? "true" : "false") << "}";
+        ss << "{\"ether_type\":\"" << hex_et.str() << "\""
+           << ",\"name\":\"" << escapeJson(et_name) << "\""
+           << ",\"packets\":" << ethertypes[i].second.packets
+           << ",\"bytes\":" << ethertypes[i].second.bytes
+           << ",\"supported\":" << (is_supported ? "true" : "false") << "}";
     }
 
-    std::cout << "],\"unsupported_breakdown\":[";
-    for (size_t i = 0; i < unsupported_items.size(); i++) {
-        if (i > 0) std::cout << ",";
-        std::cout << "{\"label\":\"" << escapeJson(unsupported_items[i].first) << "\""
-                  << ",\"packets\":" << unsupported_items[i].second.packets
-                  << ",\"bytes\":" << unsupported_items[i].second.bytes << "}";
+    ss << "],\"unsupported_breakdown\":[";
+    const size_t unsup_cap = std::min(unsupported_items.size(), MAX_PROTO_BUCKETS);
+    for (size_t i = 0; i < unsup_cap; i++) {
+        if (i > 0) ss << ",";
+        ss << "{\"label\":\"" << escapeJson(unsupported_items[i].first) << "\""
+           << ",\"packets\":" << unsupported_items[i].second.packets
+           << ",\"bytes\":" << unsupported_items[i].second.bytes << "}";
     }
-    std::cout << "]"
-              << "}"
-              << ",\"app_breakdown\":[";
+    ss << "]"
+       << "}"
+       << ",\"app_breakdown\":[";
 
     for (size_t i = 0; i < sorted_apps.size(); i++) {
-        if (i > 0) std::cout << ",";
-        std::cout << "{\"app\":\"" << escapeJson(appTypeToString(sorted_apps[i].first)) << "\""
-                  << ",\"flows\":" << sorted_apps[i].second.flows
-                  << ",\"packets\":" << sorted_apps[i].second.packets
-                  << ",\"bytes\":" << sorted_apps[i].second.bytes << "}";
+        if (i > 0) ss << ",";
+        ss << "{\"app\":\"" << escapeJson(appTypeToString(sorted_apps[i].first)) << "\""
+           << ",\"flows\":" << sorted_apps[i].second.flows
+           << ",\"packets\":" << sorted_apps[i].second.packets
+           << ",\"bytes\":" << sorted_apps[i].second.bytes << "}";
     }
 
-    std::cout << "],\"top_domains\":[";
-    for (size_t i = 0; i < top_domains.size(); i++) {
-        if (i > 0) std::cout << ",";
-        std::cout << "{\"domain\":\"" << escapeJson(top_domains[i].domain) << "\""
-                  << ",\"app\":\"" << escapeJson(appTypeToString(top_domains[i].app)) << "\""
-                  << ",\"flows\":" << top_domains[i].flows
-                  << ",\"packets\":" << top_domains[i].packets
-                  << ",\"bytes\":" << top_domains[i].bytes << "}";
+    ss << "],\"top_domains\":[";
+    const size_t dom_cap = std::min(top_domains.size(), MAX_EMITTED_TOP_DOMAINS);
+    for (size_t i = 0; i < dom_cap; i++) {
+        if (i > 0) ss << ",";
+        ss << "{\"domain\":\"" << escapeJson(top_domains[i].domain) << "\""
+           << ",\"app\":\"" << escapeJson(appTypeToString(top_domains[i].app)) << "\""
+           << ",\"flows\":" << top_domains[i].flows
+           << ",\"packets\":" << top_domains[i].packets
+           << ",\"bytes\":" << top_domains[i].bytes << "}";
     }
 
-    std::cout << "]}\n" << std::flush;
+    ss << "]}\n";
+
+    std::lock_guard<std::mutex> lock(json_mutex_);
+    appendJsonLineLocked(ss.str(), true);
 }
 
 bool DPIEngine::writeOutputHeader(const PacketAnalyzer::PcapGlobalHeader& header) {
